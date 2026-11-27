@@ -752,11 +752,16 @@ __attribute__((visibility("default"))) int rt_halt(void)
 
 __attribute__((visibility("default"))) char *rt_info(void)
 {
-	if (ensure_core() == 0) {
-		return g_diag();
-	}
+	/*
+	 * The decoy answer comes first on purpose: asking ensure_core() here would
+	 * decrypt the payload just to describe it, and would also report the core's
+	 * all-zero diag instead of the decoy's shape.
+	 */
 	if (decoy_active()) {
 		return decoy_info_json();
+	}
+	if (ensure_core() == 0) {
+		return g_diag();
 	}
 	return NULL;
 }
