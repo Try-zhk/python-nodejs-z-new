@@ -71,7 +71,8 @@ jobs:
                    tools/guard.h tools/guard_strings.h tools/secure_arena.h \
                    tools/gcm3.c tools/pack3.py tools/rtcrypto.py \
                    tools/verify_pack.py tools/audit.py tools/postprocess.py \
-                   tools/gen_guard_strings.py pack.sh app.py index.js; do
+                   tools/gen_guard_strings.py tools/exports.map \
+                   tools/core_exports.map pack.sh app.py index.js; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
               missing=1

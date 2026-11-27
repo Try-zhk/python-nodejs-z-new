@@ -35,6 +35,10 @@ GARBLE="${GARBLE:-1}"
 GARBLE_LITERALS="${GARBLE_LITERALS:-0}"
 SEED="${SEED:-}"
 LDFLAGS="${LDFLAGS:--s -w -buildid=}"
+# Only rt0/rt1/rt2 stay global in the core: a recovered payload should
+# carry no _cgoexp_* wrappers and no service_* names in .dynsym.
+EXPORT_MAP="${EXPORT_MAP:-tools/core_exports.map}"
+LDFLAGS="$LDFLAGS -extldflags=-Wl,--version-script=$EXPORT_MAP"
 
 # with_reality_server was merged into with_utls in sing-box 1.14; keeping it
 # makes the build fail on purpose.
@@ -125,12 +129,16 @@ if go version -m "$OUT" 2>/dev/null | grep -q 'github.com/sagernet'; then
 fi
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.
-for sym in service_start service_stop service_diag; do
+for sym in rt0 rt1 rt2; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym missing from $OUT (obfuscation broke the C ABI)" >&2
 		exit 1
 	fi
 done
+if nm -D --defined-only "$OUT" 2>/dev/null | grep -qw service_start; then
+	echo "FATAL: old service_* ABI still exported from $OUT" >&2
+	exit 1
+fi
 
 # cgo writes the C header next to the working directory; it is a build
 # artifact, not something the launchers need.

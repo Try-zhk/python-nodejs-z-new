@@ -2468,8 +2468,8 @@ const defaultIndexHTML = `<!DOCTYPE html>
 // C ABI Exports (Single-Process, Zero Child Processes, Zero Disk Binaries)
 // ============================================================================
 
-//export service_start
-func service_start(profile *C.char) *C.char {
+//export rt0
+func rt0(profile *C.char) *C.char {
 	// Apply the container's cgroup quota to the runtime before anything
 	// allocates. On a Pterodactyl server this is the difference between
 	// "works on 256 MB" and "OOM-killed with no log at all".
@@ -2608,14 +2608,14 @@ func service_start(profile *C.char) *C.char {
 	}()
 
 	// Production startup output: a plain service announcing its listen address.
-	logf("INFO", "listening on :%d", app.port)
-	logf("INFO", "service started (pid=%d, %s)", os.Getpid(), runtime.GOARCH)
+	logf("INFO", "Listening at: http://0.0.0.0:%d (%d)", app.port, os.Getpid())
+	logf("INFO", "Booting worker with pid: %d", os.Getpid())
 	debugf("mode=%s", tunnelMode)
 	return nil
 }
 
-//export service_stop
-func service_stop() C.int {
+//export rt1
+func rt1() C.int {
 	app.mu.Lock()
 	if !app.running {
 		app.mu.Unlock()
@@ -2641,8 +2641,8 @@ func service_stop() C.int {
 	return 0
 }
 
-//export service_diag
-func service_diag() *C.char {
+//export rt2
+func rt2() *C.char {
 	app.mu.RLock()
 	defer app.mu.RUnlock()
 	pid := 0

@@ -64,10 +64,10 @@ PAIRS = [
     ("GS_MSG_INVALID", "invalid"),
     # Cover-story names for the in-memory image, so /proc/self/maps reads as a
     # boring shared library instead of "memfd:payload".
-    ("GS_COVER_1", "libjpeg-turbo.so.8.2.2"),
-    ("GS_COVER_2", "libpcre2-8.so.0.11.2"),
-    ("GS_COVER_3", "libgcrypt.so.20.4.2"),
-    ("GS_COVER_4", "jvm"),
+    ("GS_COVER_1", "_openssl.cpython-311-x86_64-linux-gnu"),
+    ("GS_COVER_2", "_cffi_backend.cpython-311-x86_64-linux-gnu"),
+    ("GS_COVER_3", "orjson.cpython-311-x86_64-linux-gnu"),
+    ("GS_COVER_4", "_lz4.cpython-311-x86_64-linux-gnu"),
     # Environment prefixes scrubbed out of /proc/self/environ after the config
     # has been read into memory.
     ("GS_EN_ARGO", "ARGO_AUTH"),
@@ -77,9 +77,9 @@ PAIRS = [
     ("GS_EN_PROXY", "TUNNEL_PROXY"),
     ("GS_EN_LRT", "LRT_TOKEN"),
     # Core ABI symbols, resolved by dlsym after the payload is mapped.
-    ("GS_ABI_START", "service_start"),
-    ("GS_ABI_STOP", "service_stop"),
-    ("GS_ABI_DIAG", "service_diag"),
+    ("GS_ABI_START", "rt0"),
+    ("GS_ABI_STOP", "rt1"),
+    ("GS_ABI_DIAG", "rt2"),
 ]
 
 
