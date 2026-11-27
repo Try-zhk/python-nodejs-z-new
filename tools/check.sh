@@ -15,6 +15,11 @@ trap 'rm -rf "$TMP"' EXIT
 echo "== python crypto mirror"
 python3 tools/rtcrypto.py --selftest
 
+echo "== gate logic"
+cc -O2 -Wall -Wextra -std=c99 -Itools -o "$TMP/guard_logic_test" \
+	tools/guard_logic_test.c tools/guard_logic.c
+"$TMP/guard_logic_test"
+
 echo "== C primitives"
 cc -O2 -Wall -Wextra -std=c99 -Itools -o "$TMP/rtc_selftest" \
 	tools/rtc_selftest.c tools/rtc.c

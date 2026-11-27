@@ -72,6 +72,8 @@ jobs:
                    tools/gcm3.c tools/pack3.py tools/rtcrypto.py \
                    tools/verify_pack.py tools/audit.py tools/postprocess.py \
                    tools/gen_guard_strings.py tools/exports.map \
+                   tools/guard_logic.c tools/guard_logic.h \
+                   tools/guard_logic_test.c tools/decoy.c \
                    tools/core_exports.map pack.sh app.py index.js; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
@@ -79,6 +81,13 @@ jobs:
             fi
           done
           exit "$missing"
+
+      - name: Gate logic (runs on the runner, no /proc needed)
+        run: |
+          set -euo pipefail
+          cc -O2 -Wall -Wextra -std=c99 -I tools -o /tmp/guard_logic_test \
+            tools/guard_logic_test.c tools/guard_logic.c
+          /tmp/guard_logic_test
 
       - name: C primitives (RFC 8439 vectors)
         run: |

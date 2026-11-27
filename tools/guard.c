@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "guard.h"
+#include "guard_logic.h"
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -170,13 +171,10 @@ static int probe_env_knobs(void)
 			continue;
 		}
 		v = getenv(name);
-		/*
-		 * An EMPTY variable is the common case, not evidence: Docker images,
-		 * systemd units and panels all export LD_PRELOAD= with no value, and
-		 * getenv() still returns a pointer to "". Treating that as a preload
-		 * shim armed the decoy on ordinary hosts and took the tunnel down.
-		 */
-		if (v != NULL && v[0] != '\0') {
+		/* The decision lives in guard_logic.c, exercised on any host by
+		 * tools/guard_logic_test.c: an EMPTY value (what Docker, systemd and
+		 * panels export as `LD_PRELOAD=`) is not evidence of a hook. */
+		if (gl_env_knob_active(v)) {
 			return 1;
 		}
 	}
@@ -295,11 +293,9 @@ int gd_gate(void)
 	if (v != NULL && off[0] != '\0' && strcmp(v, off) == 0) {
 		return 1;
 	}
-	/* Only debugging/instrumentation vetoes a run. See guard.h. */
-	if (mask & (GD_TRACER | GD_PTRACE | GD_MAPS | GD_ENV | GD_ENVIRON)) {
-		return 0;
-	}
-	return 1;
+	/* Only debugging/instrumentation vetoes a run; the policy is unit-tested
+	 * in tools/guard_logic.c. */
+	return gl_gate_veto(mask) ? 0 : 1;
 }
 
 int gd_flags(void)

@@ -98,7 +98,7 @@ cc -O2 -fPIC -shared -s \
 	-Wl,--version-script=tools/exports.map \
 	-o "$OUT" \
 	tools/loader.c tools/rtc.c tools/guard.c tools/secure_arena.c \
-	tools/decoy.c \
+	tools/decoy.c tools/guard_logic.c \
 	tools/zstd_trace_stub.c \
 	"$WORK/s0.o" "$WORK/s1.o" "$WORK/s2.o" "$WORK/s3.o" \
 	"$WORK/libmbedtls-lrt.a" \
