@@ -2664,6 +2664,11 @@ func rt2() *C.char {
 	out, _ := json.Marshal(map[string]interface{}{
 		"running":          app.running,
 		"port":             app.port,
+		"sub_path":         app.subPath,
+		// Both read late: guards against an environment scrub that runs
+		// before the core has consumed its config.
+		"sub_token_set":    strings.TrimSpace(s.getEnv("SUB_TOKEN", "")) != "",
+		"tg_ready":         s.tgNotifyEnabled(),
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
 		"tunnel_host":      maskHost(app.tunnelHost),

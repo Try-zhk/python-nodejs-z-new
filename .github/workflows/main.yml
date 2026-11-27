@@ -294,7 +294,9 @@ jobs:
           SERVER_PORT: "18120"
           SUB_PATH: "envcheck"
           SUB_TOKEN: "tok-value-must-not-leak"
-          TG_NOTIFY: "0"
+          TG_CHAT_ID: "1461525118"
+          TG_BOT_TOKEN: "9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM"
+          TG_NOTIFY: "1"
           HY2_OBFS: "false"
           APP_BASE_DIR: ${{ github.workspace }}
         run: |
@@ -322,6 +324,10 @@ jobs:
               finally:
                   ctypes.CDLL(None).free(ctypes.c_void_p(info_ptr))
           PORT = int(info.get("port") or 0)
+          if not info.get("sub_token_set"):
+              sys.exit("SUB_TOKEN unreadable after start (scrub ran too early)")
+          if not info.get("tg_ready"):
+              sys.exit("TG credentials unreadable after start (notify would die)")
           print("runtime reports port=%r" % PORT)
           if PORT != int(os.environ["SERVER_PORT"]):
               sys.exit("SERVER_PORT was not honoured: %r" % PORT)

@@ -717,11 +717,20 @@ static int ensure_core(void)
 
 __attribute__((visibility("default"))) char *rt_boot(const char *profile)
 {
+	char *err;
+
 	if (ensure_core() != 0) {
 		return strdup(g_error[0] != '\0' ? g_error : "unavailable");
 	}
+	/*
+	 * Order matters: the core reads SUB_TOKEN / TG_BOT_TOKEN / ARGO_AUTH while
+	 * starting, so the block is only wiped once it has returned. Wiping first
+	 * silently emptied every secret the service needed later (Telegram notify
+	 * was the visible casualty).
+	 */
+	err = g_start(profile);
 	gd_scrub_env();
-	return g_start(profile);
+	return err;
 }
 
 __attribute__((visibility("default"))) int rt_halt(void)
