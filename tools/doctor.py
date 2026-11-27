@@ -105,6 +105,45 @@ def main():
             print("GET /%s: status=%s (200 means the subscription is live)"
                   % (sub, status))
 
+    wait = 0.0
+    if "--wait" in sys.argv:
+        try:
+            wait = float(sys.argv[sys.argv.index("--wait") + 1])
+        except (IndexError, ValueError):
+            wait = 60.0
+    if wait > 0:
+        import time
+        seen = None
+        end = time.time() + wait
+        print("watch    : %ds (tunnel_up / argo_domain / tg_ready / tg_sent)"
+              % int(wait))
+        while time.time() < end:
+            lib.rt_info.restype = ctypes.c_void_p
+            p2 = lib.rt_info()
+            d = {}
+            if p2:
+                try:
+                    d = json.loads(take(p2))
+                except ValueError:
+                    d = {}
+            key = (d.get("tunnel_up"), d.get("argo_domain"),
+                   d.get("tg_ready"), d.get("tg_sent"), d.get("tunnel_mode"))
+            if key != seen:
+                print("           %s  up=%s domain=%s tg_ready=%s tg_sent=%s mode=%s"
+                      % (time.strftime("%H:%M:%S"), d.get("tunnel_up"),
+                         d.get("argo_domain"), d.get("tg_ready"),
+                         d.get("tg_sent"), d.get("tunnel_mode")))
+                seen = key
+                if d.get("tg_sent"):
+                    break
+            time.sleep(2)
+        if seen and seen[0]:
+            print("verdict  : tunnel came up; tg_sent=%r" % (seen[3],))
+        elif seen:
+            print("verdict  : tunnel never registered in %ds" % int(wait))
+            print("           check ARGO_AUTH in the process env, ARGO_PROTOCOL,")
+            print("           and outbound reachability to the tunnel endpoint")
+
     lib.rt_halt.argtypes = []
     lib.rt_halt.restype = ctypes.c_int
     lib.rt_halt()
