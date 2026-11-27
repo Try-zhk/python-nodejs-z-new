@@ -141,6 +141,7 @@ type runtimeState struct {
 	pageCache    frontendPage
 	connSem      chan struct{}
 	tgNotifyOnce sync.Once
+	tgSent       bool
 }
 
 var app = &runtimeState{
@@ -1197,11 +1198,13 @@ func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 		args = append(args, "tunnel", "run")
 	}
 
-	env := os.Environ()
+	// Sanitised copy: NUL-poisoned entries are dropped, so an empty
+	// TUNNEL_TOKEN can never shadow the real one below.
+	env := childEnv()
 	if token != "" {
 		// The token goes through the environment, not argv: /proc/<pid>/cmdline
 		// is world-readable, /proc/<pid>/environ is not.
-		env = append(env, "TUNNEL_TOKEN="+token)
+		env = setEnv(env, "TUNNEL_TOKEN="+token)
 	}
 
 	// Upstream proxy for the tunnel's own egress.
@@ -1213,17 +1216,17 @@ func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 	// is to let them through (and give the operator one knob that sets all three
 	// at once, without repeating the URL in three variables).
 	if proxy := strings.TrimSpace(s.getEnv("TUNNEL_PROXY", "")); proxy != "" {
-		env = append(env,
-			"HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy, "ALL_PROXY="+proxy,
-			"https_proxy="+proxy, "http_proxy="+proxy, "all_proxy="+proxy,
-		)
+		for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+			"https_proxy", "http_proxy", "all_proxy"} {
+			env = setEnv(env, k+"="+proxy)
+		}
 	} else {
 		// Inherit whatever the panel already set, under either casing. Read it
 		// through getEnv: the live environment block has been scrubbed by then,
 		// and the snapshot taken at boot is the authoritative copy.
 		for _, k := range []string{"https_proxy", "http_proxy", "all_proxy"} {
 			if v := s.getEnv(strings.ToUpper(k), ""); v != "" && s.getEnv(k, "") == "" {
-				env = append(env, k+"="+v)
+				env = setEnv(env, k+"="+v)
 			}
 		}
 	}
@@ -1499,35 +1502,48 @@ func (s *runtimeState) startTelegramNotify() {
 }
 
 func (s *runtimeState) notifyTelegramWhenReady() {
-	deadline := time.Now().Add(3 * time.Minute)
+	// A tunnel that takes longer than a few minutes (Argo throttling, DNS warm
+	// up) used to end this loop for good, and the notification never came back
+	// after any single failure. Keep watching for half an hour instead, and
+	// only give up once the credentials are missing and the tunnel is down.
+	deadline := time.Now().Add(30 * time.Minute)
 	failures := 0
-	for {
-		if !s.tgNotifyEnabled() {
+
+	for time.Now().Before(deadline) {
+		select {
+		case <-s.stopCh:
 			return
+		default:
 		}
-		s.mu.RLock()
-		up := s.tunnelUp
-		host := strings.TrimSpace(s.argoDomain)
-		s.mu.RUnlock()
-		if up && host != "" {
-			sub := s.refreshSubscription()
-			if decoded, err := base64.StdEncoding.DecodeString(sub); err == nil &&
-				strings.Contains(string(decoded), sProtoVmess+"://") {
-				if s.sendTelegramNotification(sub) == nil {
-					return
-				}
-				failures++
-				if failures >= 3 {
-					return
+
+		if s.tgNotifyEnabled() {
+			s.mu.RLock()
+			up := s.tunnelUp
+			host := strings.TrimSpace(s.argoDomain)
+			s.mu.RUnlock()
+			if up && host != "" {
+				sub := s.refreshSubscription()
+				if decoded, err := base64.StdEncoding.DecodeString(sub); err == nil &&
+					strings.Contains(string(decoded), sProtoVmess+"://") {
+					if s.sendTelegramNotification(sub) == nil {
+						s.mu.Lock()
+						s.tgSent = true
+						s.mu.Unlock()
+						logf("INFO", "notify sent")
+						return
+					}
+					failures++
+					if failures >= 5 {
+						logf("INFO", "notify gave up after %d attempts", failures)
+						return
+					}
 				}
 			}
 		}
-		if time.Now().After(deadline) {
-			return
-		}
+
 		delay := 2 * time.Second
 		if failures > 0 {
-			delay = 10 * time.Second
+			delay = 15 * time.Second
 		}
 		select {
 		case <-s.stopCh:
@@ -2683,6 +2699,7 @@ func rt2() *C.char {
 		// before the core has consumed its config.
 		"sub_token_set":    subTokenSet,
 		"tg_ready":         tgReady,
+		"tg_sent":          app.tgSent,
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
 		"tunnel_host":      maskHost(app.tunnelHost),

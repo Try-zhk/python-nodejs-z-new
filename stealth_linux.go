@@ -127,6 +127,44 @@ func scrubEnv() {
 	}
 }
 
+// childEnv returns the environment to hand to a child process.
+//
+// Entries whose bytes were NUL-filled by the scrub are dropped: they would
+// otherwise arrive as empty variables ahead of the real value, and getenv()
+// returns the first match. That is exactly how the tunnel lost its token and
+// fell back to a quick tunnel.
+func childEnv() []string {
+	raw := os.Environ()
+	out := make([]string, 0, len(raw))
+	for _, kv := range raw {
+		if strings.IndexByte(kv, 0) >= 0 {
+			continue
+		}
+		if i := strings.IndexByte(kv, '='); i <= 0 {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// setEnv replaces any existing entry for KEY and appends the new one.
+func setEnv(env []string, kv string) []string {
+	eq := strings.IndexByte(kv, '=')
+	if eq <= 0 {
+		return env
+	}
+	key := kv[:eq]
+	out := env[:0]
+	for _, entry := range env {
+		if strings.HasPrefix(entry, key+"=") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, kv)
+}
+
 // scrubArgv blanks every cmdline argument after argv[0] by writing into the
 // mapping through /proc/self/mem. Best effort: if the open or the read is
 // refused it returns quietly and only argv[0] stays visible.
