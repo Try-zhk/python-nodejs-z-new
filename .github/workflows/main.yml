@@ -337,8 +337,32 @@ jobs:
           status = probe("/proc/self/status", "r") or ""
           tracer = [l for l in status.splitlines() if l.startswith("TracerPid:")]
           print("status: %s" % (tracer[0] if tracer else "n/a"))
+
+          # Regression guard: tokens must survive the environment scrub through
+          # the boot-time snapshot. Reading them late (a subscription request,
+          # a Telegram send) is exactly the path a botched scrub breaks.
+          import urllib.error, urllib.request
+
+          def http(path):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:18120" + path,
+                                              timeout=5) as r:
+                      return r.status
+              except urllib.error.HTTPError as exc:
+                  return exc.code
+              except Exception as exc:
+                  return repr(exc)
+
+          with_tok = http("/envcheck?token=" + SECRET)
+          no_tok = http("/envcheck")
+          print("subscription with token=%r without=%r" % (with_tok, no_tok))
+          if with_tok != 200:
+              sys.exit("tokenised subscription failed after the scrub")
+          if no_tok != 404:
+              sys.exit("token gate did not reject a request without a token")
+
           lib.rt_halt()
-          print("env/argv/maps checks passed")
+          print("env/argv/maps/token checks passed")
           PY
 
   release:

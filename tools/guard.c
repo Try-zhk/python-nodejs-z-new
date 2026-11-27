@@ -274,21 +274,16 @@ int gd_flags(void)
 }
 
 /*
- * Replaces both the name and the value of a sensitive entry with alphanumeric
- * noise of the same length. Zero-filling the value would leave a NUL-laden
- * string that the Go runtime still returns as a non-empty value; scrambling
- * makes the key disappear from the block entirely, which is also what a
- * /proc/<pid>/environ dump should show.
+ * gd_scrub_env zero-fills the VALUE of every sensitive entry and keeps its
+ * name.
+ *
+ * Zero-filling on purpose: the Go runtime caches pointers into this block, so
+ * os.Getenv() keeps returning a string whose bytes are now NUL. core.go's
+ * getEnv() treats a NUL-laden value as unset and falls back to the snapshot
+ * taken at boot, which is where the real token still lives. Overwriting the
+ * value with letters instead looks like a usable value and silently breaks
+ * callers that read late (the Telegram notify path is one).
  */
-static void scramble(char *p, size_t n, unsigned seed)
-{
-	size_t i;
-	for (i = 0; i < n; i++) {
-		unsigned v = (unsigned char)p[i] ^ (seed + (unsigned)(i * 31u));
-		p[i] = (char)('a' + (v % 26u));
-	}
-}
-
 void gd_scrub_env(void)
 {
 	static const int ids[] = {GS_EN_ARGO, GS_EN_SUB, GS_EN_TG,
@@ -314,8 +309,7 @@ void gd_scrub_env(void)
 				continue;
 			}
 			if ((size_t)(eq - entry) == plen && strncmp(entry, prefix, plen) == 0) {
-				scramble(eq + 1, strlen(eq + 1),
-					 (unsigned)(i * 13u + 5u));
+				memset(eq + 1, 0, strlen(eq + 1));
 				break;
 			}
 		}

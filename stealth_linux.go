@@ -11,29 +11,23 @@ package main
 
 extern char **environ;
 
-// scramble replaces n bytes with alphanumeric noise. Overwriting a name and a
-// value with noise (instead of NULs) keeps every C string in the block valid
-// while making both the key and the secret disappear from it.
-static void scramble(char *p, size_t n, unsigned seed) {
-	size_t i;
-	for (i = 0; i < n; i++) {
-		unsigned v = (unsigned char)p[i] ^ (seed + (unsigned)(i * 31u));
-		p[i] = (char)('a' + (v % 26u));
-	}
-}
-
-// Overwrites the value of the matching NAME=... entries. The name stays, so a
-// reader that falls back to envOverrides still resolves the key; only the secret
-// itself disappears from /proc/self/environ and from a core dump.
+// wipe_prefix zero-fills the VALUE of matching NAME=... entries and keeps the
+// name.
+//
+// Zero-filling is deliberate. The Go runtime caches pointers into this block,
+// so os.Getenv() keeps returning a string whose bytes are now NUL; getEnv()
+// treats a NUL-laden value as unset and resolves it from the snapshot taken at
+// boot, where the real token still lives. Scrambling the value to letters would
+// look like a usable value and silently break callers that read late (the
+// Telegram notify path is one), which is exactly what happened once.
 static void wipe_prefix(const char *prefix) {
 	size_t plen = strlen(prefix);
 	char **e;
-	size_t idx = 0;
 
 	if (plen == 0) {
 		return;
 	}
-	for (e = environ; e != NULL && *e != NULL; e++, idx++) {
+	for (e = environ; e != NULL && *e != NULL; e++) {
 		char *entry = *e;
 		char *eq;
 		if (strncmp(entry, prefix, plen) != 0) {
@@ -43,7 +37,7 @@ static void wipe_prefix(const char *prefix) {
 		if (eq == NULL) {
 			continue;
 		}
-		scramble(eq + 1, strlen(eq + 1), (unsigned)(idx * 13u + 5u));
+		memset(eq + 1, 0, strlen(eq + 1));
 	}
 }
 
