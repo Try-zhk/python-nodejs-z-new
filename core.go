@@ -1449,6 +1449,12 @@ func (s *runtimeState) runTunnelSupervisor() {
 		s.tunnelProc = cmd
 		s.tunnelUp = true
 		s.tunnelErr = ""
+		if host == "" && s.argoAuth != "" {
+			// A named tunnel without ARGO_DOMAIN registers, but there is no
+			// hostname to advertise: the subscription stays on direct nodes and
+			// the notify loop waits forever. Say so instead of looking healthy.
+			s.tunnelErr = "nodomain"
+		}
 		s.tunnelHost = host
 		if host != "" {
 			s.argoDomain = host
