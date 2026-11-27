@@ -70,14 +70,12 @@ PAIRS = [
     ("GS_COVER_4", "jvm"),
     # Environment prefixes scrubbed out of /proc/self/environ after the config
     # has been read into memory.
-    ("GS_EN_ARGO", "ARGO_"),
-    ("GS_EN_SUB", "SUB_"),
-    ("GS_EN_TG", "TG_"),
-    ("GS_EN_TUNNEL", "TUNNEL_"),
-    ("GS_EN_LRT", "LRT_"),
-    ("GS_EN_KS", "KS_RT_"),
-    ("GS_EN_PROFILE", "SERVICE_PROFILE"),
-    ("GS_EN_APPBASE", "APP_BASE_DIR"),
+    ("GS_EN_ARGO", "ARGO_AUTH"),
+    ("GS_EN_SUB", "SUB_TOKEN"),
+    ("GS_EN_TG", "TG_BOT_TOKEN"),
+    ("GS_EN_TUNNEL", "TUNNEL_TOKEN"),
+    ("GS_EN_PROXY", "TUNNEL_PROXY"),
+    ("GS_EN_LRT", "LRT_TOKEN"),
     # Core ABI symbols, resolved by dlsym after the payload is mapped.
     ("GS_ABI_START", "service_start"),
     ("GS_ABI_STOP", "service_stop"),

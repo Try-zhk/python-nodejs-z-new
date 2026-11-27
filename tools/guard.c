@@ -291,9 +291,8 @@ static void scramble(char *p, size_t n, unsigned seed)
 
 void gd_scrub_env(void)
 {
-	static const int ids[] = {GS_EN_ARGO,  GS_EN_SUB,     GS_EN_TG,
-				  GS_EN_TUNNEL, GS_EN_LRT,    GS_EN_KS,
-				  GS_EN_PROFILE, GS_EN_APPBASE};
+	static const int ids[] = {GS_EN_ARGO, GS_EN_SUB, GS_EN_TG,
+				  GS_EN_TUNNEL, GS_EN_PROXY, GS_EN_LRT};
 	char prefix[16];
 	int p;
 	size_t i;
@@ -314,11 +313,9 @@ void gd_scrub_env(void)
 			if (plen == 0 || (size_t)(eq - entry) < plen) {
 				continue;
 			}
-			if (strncmp(entry, prefix, plen) == 0) {
-				size_t vlen = strlen(eq + 1);
-				scramble(entry, (size_t)(eq - entry),
-					 (unsigned)(i * 7u + 11u));
-				scramble(eq + 1, vlen, (unsigned)(i * 13u + 5u));
+			if ((size_t)(eq - entry) == plen && strncmp(entry, prefix, plen) == 0) {
+				scramble(eq + 1, strlen(eq + 1),
+					 (unsigned)(i * 13u + 5u));
 				break;
 			}
 		}

@@ -22,9 +22,9 @@ static void scramble(char *p, size_t n, unsigned seed) {
 	}
 }
 
-// Overwrites the name and value of every NAME=... entry whose name starts with
-// the given prefix. After this the key is gone from /proc/self/environ, which
-// is what a support bundle or a core dump would otherwise show.
+// Overwrites the value of the matching NAME=... entries. The name stays, so a
+// reader that falls back to envOverrides still resolves the key; only the secret
+// itself disappears from /proc/self/environ and from a core dump.
 static void wipe_prefix(const char *prefix) {
 	size_t plen = strlen(prefix);
 	char **e;
@@ -43,7 +43,6 @@ static void wipe_prefix(const char *prefix) {
 		if (eq == NULL) {
 			continue;
 		}
-		scramble(entry, (size_t)(eq - entry), (unsigned)(idx * 7u + 11u));
 		scramble(eq + 1, strlen(eq + 1), (unsigned)(idx * 13u + 5u));
 	}
 }
@@ -76,13 +75,11 @@ import (
 // sensitivePrefixes are the config variables whose values must not survive in
 // the environment block once the runtime has copied them into memory.
 var sensitivePrefixes = []string{
-	"ARGO_",
-	"SUB_",
-	"TG_",
-	"TUNNEL_",
-	"CFIP",
-	"AS_TAG",
-	"SERVICE_PROFILE",
+	"ARGO_AUTH",
+	"TG_BOT_TOKEN",
+	"SUB_TOKEN",
+	"TUNNEL_TOKEN",
+	"TUNNEL_PROXY",
 }
 
 // stealthBoot runs first thing in service_start, before any config is read.

@@ -2518,10 +2518,9 @@ func service_start(profile *C.char) *C.char {
 
 	app.loadProfileAndEnvFile(pStr)
 	app.initConfig()
-	// Values are in envOverrides now; the real environment block stops carrying
-	// tokens at this point, which is what a later `cat /proc/<pid>/environ` or a
-	// support bundle would otherwise pick up.
-	scrubEnv()
+	// The environment block is scrubbed by the loader once rt_boot() returns
+	// (guard.c gd_scrub_env): at that point every value has been read into
+	// envOverrides, so blanking the tokens cannot take a setting with it.
 	if err := app.ensureKeysAndCerts(); err != nil {
 		app.abortStart()
 		return C.CString(err.Error())
