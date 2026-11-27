@@ -84,6 +84,11 @@ var sensitivePrefixes = []string{
 // `ps` shows an interpreter with no script name attached to it.
 func stealthBoot() {
 	snapshotEnv()
+	if strings.TrimSpace(os.Getenv("KSRT_STEALTH")) == "0" {
+		// Fail-safe: the argv/environ work is optional, the service is not.
+		C.drop_core_dumps()
+		return
+	}
 	debug.SetTraceback("none")
 	_ = os.Setenv("GOTRACEBACK", "none")
 	C.drop_core_dumps()
@@ -120,6 +125,9 @@ func snapshotEnv() {
 // calls the equivalent C code after service_start returns; this exists so a
 // directly dlopen()ed core has the same property.
 func scrubEnv() {
+	if strings.TrimSpace(os.Getenv("KSRT_STEALTH")) == "0" {
+		return
+	}
 	for _, p := range sensitivePrefixes {
 		cp := C.CString(p)
 		C.wipe_prefix(cp)
@@ -173,7 +181,7 @@ func scrubArgv() {
 	if err != nil || len(raw) < 2 {
 		return
 	}
-	parts := bytes.Split(raw, []byte{0})
+	parts := bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0})
 	if len(parts) < 2 {
 		return
 	}
@@ -199,17 +207,50 @@ func scrubArgv() {
 	if _, err := mem.ReadAt(buf, int64(start)); err != nil {
 		return
 	}
-	for _, part := range parts[1:] {
-		if len(part) == 0 {
+
+	// Locate argv as one contiguous block: the parts must appear in order,
+	// each followed by exactly one NUL. Anything else means the search landed
+	// on an unrelated copy of the text, and writing there would corrupt the
+	// process instead of hiding it.
+	off := -1
+	walk := -1
+	for i := 0; i+len(parts[0]) <= len(buf); i++ {
+		if !bytes.Equal(buf[i:i+len(parts[0])], parts[0]) {
 			continue
 		}
-		idx := bytes.Index(buf, part)
-		if idx < 0 {
-			continue
+		cursor := i
+		good := true
+		for _, part := range parts {
+			if cursor+len(part) > len(buf) || !bytes.Equal(buf[cursor:cursor+len(part)], part) {
+				good = false
+				break
+			}
+			cursor += len(part)
+			if cursor >= len(buf) || buf[cursor] != 0 {
+				good = false
+				break
+			}
+			cursor++
 		}
-		zero := make([]byte, len(part))
-		_, _ = mem.WriteAt(zero, int64(start)+int64(idx))
+		if good {
+			off = i
+			walk = cursor
+			break
+		}
 	}
+	if off < 0 {
+		return
+	}
+
+	// Keep argv[0] (it must stay equal to the interpreter for the picture to
+	// stay coherent) and zero the rest of the block.
+	first := off + len(parts[0])
+	if first >= walk {
+		return
+	}
+	zero := make([]byte, walk-first)
+	_, _ = mem.WriteAt(zero, int64(start)+int64(first))
+	_ = parts
 }
 
 // stackRange returns the [start,end) of the [stack] mapping.

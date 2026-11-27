@@ -1601,7 +1601,13 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	form.Set("chat_id", chatID)
 	form.Set("text", text)
 	form.Set("disable_web_page_preview", "true")
-	endpoint := "https://api.telegram.org/bot" + token + "/sendMessage"
+	// TG_API_BASE exists so the notify path can be exercised against a local
+	// capture server; production leaves it empty.
+	base := strings.TrimSpace(s.getEnv("TG_API_BASE", ""))
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendMessage"
 	client := &http.Client{Timeout: 20 * time.Second}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {

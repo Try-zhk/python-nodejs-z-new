@@ -433,6 +433,74 @@ jobs:
           print("decoy checks passed")
           PY
 
+      - name: Telegram notify reaches the API (local capture)
+        env:
+          SERVER_PORT: "18140"
+          TUNNEL_BIN: ${{ github.workspace }}/work/stub_client
+          STUB_DUMP: ${{ github.workspace }}/work/stub-tg.txt
+          TG_CHAT_ID: "1461525118"
+          TG_BOT_TOKEN: "9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM"
+          TG_API_BASE: "http://127.0.0.1:18145"
+          TG_NOTIFY: "1"
+          HY2_OBFS: "false"
+          APP_BASE_DIR: ${{ github.workspace }}/work/tg
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cc -O2 -Wall -o work/stub_client tools/stub_client.c
+          python3 - <<'PY'
+          import ctypes, json, os, subprocess, sys, threading, time
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          hits = []
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  body = self.rfile.read(n) if n else b""
+                  hits.append((self.path, body[:200]))
+                  self.send_response(200)
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"{}")
+
+              def log_message(self, *_a):
+                  pass
+
+          srv = HTTPServer(("127.0.0.1", 18145), Handler)
+          threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+          lib = ctypes.CDLL(os.path.abspath("librt-${{ matrix.arch }}.so"))
+          lib.rt_boot.argtypes = [ctypes.c_char_p]
+          lib.rt_boot.restype = ctypes.c_void_p
+          err = lib.rt_boot(None)
+          if err:
+              sys.exit("rt_boot failed on the tg path")
+
+          deadline = time.time() + 60
+          while time.time() < deadline and not hits:
+              time.sleep(0.5)
+
+          lib.rt_info.restype = ctypes.c_void_p
+          ptr = lib.rt_info()
+          info = json.loads(ctypes.string_at(ptr).decode()) if ptr else {}
+          print("diag: %r" % (info,))
+          print("captured: %r" % ([(p, b[:60]) for p, b in hits],))
+          lib.rt_halt()
+          srv.shutdown()
+
+          if not hits:
+              sys.exit("no Telegram POST arrived: the notify path is dead")
+          path, body = hits[0]
+          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendMessage" not in path:
+              sys.exit("POST path has the wrong bot token: %s" % path)
+          if b"chat_id=1461525118" not in body:
+              sys.exit("POST body lost the chat id")
+          if "tg_sent" in info and info["tg_sent"] is not True:
+              sys.exit("diag says tg_sent=%r" % info.get("tg_sent"))
+          print("telegram notify path verified")
+          PY
+
   release:
     name: Publish Release
     needs: [crypto, pack, e2e]

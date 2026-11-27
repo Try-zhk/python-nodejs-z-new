@@ -54,6 +54,20 @@ APP_BASE_DIR="$TMP/disabled" \
 		--work "$TMP/disabled" \
 		--disable-argo
 
+echo "selftest: fixed tunnel token reaches the client"
+APP_BASE_DIR="$TMP/fixed" \
+	SERVER_PORT="$((PORT + 2))" \
+	ARGO_AUTH="tok-SELFTEST-123" \
+	ARGO_DOMAIN="selftest-fixed.example.com" \
+	TUNNEL_BIN="$TMP/stub_client" \
+	STUB_DUMP="$TMP/stub-fixed.txt" \
+	TG_NOTIFY="0" \
+	HY2_OBFS="false" \
+	python3 tools/tunnel_env_test.py \
+		--lib "$SO" \
+		--dump "$TMP/stub-fixed.txt" \
+		--expect-token "tok-SELFTEST-123"
+
 BAD="$TMP/tampered.so"
 SEG="${WORK:-build/pack-x86}/payload/s2.bin"
 if [ ! -f "$SEG" ]; then
