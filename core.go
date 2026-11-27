@@ -2643,6 +2643,11 @@ func rt1() C.int {
 
 //export rt2
 func rt2() *C.char {
+	// Read the two late-bound switches before taking the state lock: getEnv
+	// takes it as well, and a nested read lock can stall behind a writer.
+	subTokenSet := strings.TrimSpace(app.getEnv("SUB_TOKEN", "")) != ""
+	tgReady := app.tgNotifyEnabled()
+
 	app.mu.RLock()
 	defer app.mu.RUnlock()
 	pid := 0
@@ -2667,8 +2672,8 @@ func rt2() *C.char {
 		"sub_path":         app.subPath,
 		// Both read late: guards against an environment scrub that runs
 		// before the core has consumed its config.
-		"sub_token_set":    strings.TrimSpace(s.getEnv("SUB_TOKEN", "")) != "",
-		"tg_ready":         s.tgNotifyEnabled(),
+		"sub_token_set":    subTokenSet,
+		"tg_ready":         tgReady,
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
 		"tunnel_host":      maskHost(app.tunnelHost),
