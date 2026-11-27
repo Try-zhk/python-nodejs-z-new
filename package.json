@@ -1,0 +1,11 @@
+{
+  "name": "service-host",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "koffi": "^2.9.0"
+  }
+}

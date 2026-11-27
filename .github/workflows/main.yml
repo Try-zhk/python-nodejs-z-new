@@ -1,0 +1,321 @@
+name: Build runtime
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      enable_argo:
+        description: "是否开启 Argo 隧道；默认开启，关闭后只保留直连节点"
+        required: false
+        type: boolean
+        default: true
+      argo_auth:
+        description: "固定 Argo 隧道 token；留空 = 临时 Argo（quick tunnel）"
+        required: false
+      argo_domain:
+        description: "固定 Argo 隧道域名；留空 = 临时 Argo 自动分配"
+        required: false
+      argo_protocol:
+        description: "Argo 传输协议；不确定选 http2"
+        required: false
+        type: choice
+        options:
+          - http2
+          - quic
+          - auto
+        default: http2
+      sub_path:
+        description: "订阅路径；留空 = 内置默认"
+        required: false
+      sub_token:
+        description: "订阅访问 token；留空 = 不启用"
+        required: false
+      tg_chat_id:
+        description: "Telegram chat ID；留空 = 使用内置默认"
+        required: false
+      tg_bot_token:
+        description: "Telegram bot token；留空 = 使用内置默认"
+        required: false
+      advanced_json:
+        description: "高级覆盖 JSON；不懂请留空（可填 CFIP、AS_TAG、TG_NOTIFY）"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SINGBOX_TAGS: "with_quic with_utls"
+  GO_VERSION: "1.27"
+  GARBLE_VERSION: "v0.18.0"
+
+jobs:
+  crypto:
+    name: Crypto and generator gates
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential python3
+
+      - name: C primitives (RFC 8439 vectors)
+        run: |
+          set -euo pipefail
+          cc -O2 -Wall -Wextra -I tools -o rtc_selftest tools/rtc_selftest.c tools/rtc.c
+          ./rtc_selftest
+
+      - name: Python mirror
+        run: python3 tools/rtcrypto.py --selftest
+
+      - name: String table is reproducible
+        run: |
+          set -euo pipefail
+          python3 tools/gen_guard_strings.py > /tmp/guard_strings.h
+          diff -u tools/guard_strings.h /tmp/guard_strings.h
+
+  build:
+    name: Build core (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev python3
+
+      - name: Install garble
+        run: go install mvdan.cc/garble@${{ env.GARBLE_VERSION }}
+
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Prepare build defaults
+        env:
+          IN_ENABLE_ARGO: ${{ inputs.enable_argo }}
+          IN_ARGO_AUTH: ${{ inputs.argo_auth }}
+          IN_ARGO_DOMAIN: ${{ inputs.argo_domain }}
+          IN_ARGO_PROTOCOL: ${{ inputs.argo_protocol }}
+          IN_SUB_PATH: ${{ inputs.sub_path }}
+          IN_SUB_TOKEN: ${{ inputs.sub_token }}
+          IN_TG_CHAT_ID: ${{ inputs.tg_chat_id }}
+          IN_TG_BOT_TOKEN: ${{ inputs.tg_bot_token }}
+          IN_ADVANCED_JSON: ${{ inputs.advanced_json }}
+        run: |
+          set -euo pipefail
+          python3 - >> "$GITHUB_ENV" <<'PY'
+          import base64, json, os
+          g = os.environ.get
+          def s(k):
+              return (str(g(k) or "")).strip()
+          vals = {}
+          if s("IN_ENABLE_ARGO").lower() == "false":
+              vals["DISABLE_ARGO"] = "true"
+          pairs = {
+              "IN_ARGO_AUTH": "ARGO_AUTH",
+              "IN_ARGO_DOMAIN": "ARGO_DOMAIN",
+              "IN_ARGO_PROTOCOL": "ARGO_PROTOCOL",
+              "IN_SUB_PATH": "SUB_PATH",
+              "IN_SUB_TOKEN": "SUB_TOKEN",
+              "IN_TG_CHAT_ID": "TG_CHAT_ID",
+              "IN_TG_BOT_TOKEN": "TG_BOT_TOKEN",
+          }
+          for src, dst in pairs.items():
+              if s(src):
+                  vals[dst] = s(src)
+          adv = s("IN_ADVANCED_JSON")
+          if adv:
+              try:
+                  extra = json.loads(adv)
+                  if isinstance(extra, dict):
+                      for k, v in extra.items():
+                          vals[str(k)] = str(v)
+              except Exception:
+                  pass
+          if vals:
+              blob = base64.b64encode(json.dumps(vals).encode()).decode()
+              print("BUILD_DEFAULTS_B64=" + blob)
+          PY
+
+      - name: Build core
+        env:
+          TAGS: ${{ env.SINGBOX_TAGS }}
+        run: |
+          set -euo pipefail
+          OUT="librt-core-${{ matrix.arch }}.so" bash build.sh
+
+      - name: Upload core
+        uses: actions/upload-artifact@v4
+        with:
+          name: librt-core-${{ matrix.arch }}
+          path: librt-core-${{ matrix.arch }}.so
+          if-no-files-found: error
+
+  pack:
+    name: Pack v3 (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev binutils python3
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: librt-core-${{ matrix.arch }}
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          CORE="$PWD/librt-core-${{ matrix.arch }}.so" \
+            OUT="$PWD/librt-${{ matrix.arch }}.so" \
+            WORK="$PWD/work" \
+            bash pack.sh
+
+      - name: ABI check
+        run: |
+          set -euo pipefail
+          f="librt-${{ matrix.arch }}.so"
+          for sym in rt_boot rt_halt rt_info rt_flags; do
+            nm -D --defined-only "$f" | grep -qw "$sym" \
+              || { echo "::error::$sym is not exported from $f"; exit 1; }
+          done
+          if nm -D --defined-only "$f" | grep -qw service_start; then
+            echo "::error::old ABI symbol still exported"; exit 1
+          fi
+
+      - name: Upload loader
+        uses: actions/upload-artifact@v4
+        with:
+          name: librt-${{ matrix.arch }}
+          path: librt-${{ matrix.arch }}.so
+          if-no-files-found: error
+
+      - name: Upload segment fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: segments-${{ matrix.arch }}
+          path: work/payload/s*.bin
+          if-no-files-found: error
+
+  e2e:
+    name: Selftest (${{ matrix.target }})
+    needs: pack
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev python3
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: librt-${{ matrix.arch }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: segments-${{ matrix.arch }}
+          path: work/payload
+
+      - name: Selftest (quick tunnel, then tunnel disabled, then tamper)
+        run: |
+          set -euo pipefail
+          SO="$PWD/librt-${{ matrix.arch }}.so" PORT=18099 WORK="$PWD/work" \
+            bash tools/selftest.sh
+
+      - name: Environment is not readable after start
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ctypes, json, os, subprocess, sys, time
+          so = os.path.abspath("librt-${{ matrix.arch }}.so")
+          os.environ["SERVER_PORT"] = "18120"
+          os.environ["SUB_PATH"] = "envcheck"
+          os.environ["SUB_TOKEN"] = "tok-value-must-not-leak"
+          os.environ["TG_NOTIFY"] = "0"
+          os.environ["HY2_OBFS"] = "false"
+          os.environ["APP_BASE_DIR"] = os.getcwd()
+          lib = ctypes.CDLL(so)
+          lib.rt_boot.argtypes = [ctypes.c_char_p]
+          lib.rt_boot.restype = ctypes.c_void_p
+          err = lib.rt_boot(None)
+          if err:
+              sys.exit("rt_boot failed")
+          raw = open("/proc/self/environ", "rb").read()
+          if b"tok-value-must-not-leak" in raw:
+              sys.exit("SUB_TOKEN value still in /proc/self/environ")
+          cmd = open("/proc/self/cmdline", "rb").read()
+          if b"<stdin>" in cmd:
+              sys.exit("argv was not scrubbed")
+          maps = open("/proc/self/maps").read()
+          if "memfd:" not in maps:
+              sys.exit("core was not mapped from a memfd")
+          print("env/argv/maps checks passed")
+          lib.rt_halt()
+          PY
+
+  release:
+    name: Publish Release
+    needs: [crypto, pack, e2e]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: librt-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -l artifacts
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest artifacts/librt-x86.so artifacts/librt-arm.so \
+            --title "runtime latest" \
+            --notes "librt-x86.so (x86_64) / librt-arm.so (aarch64). 启动器用仓库里的 app.py 或 index.js。"

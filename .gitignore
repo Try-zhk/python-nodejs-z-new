@@ -1,0 +1,47 @@
+# build output
+librt-*.so
+librt-*.h
+*.so
+*.h.part
+
+# runtime state (never commit instance identity or cached certs)
+.cache/
+.local/
+.tmp/
+config.env
+state.dat
+machine.id
+tls.crt
+tls.key
+cache.db
+
+# node
+node_modules/
+package-lock.json
+
+# misc
+__pycache__/
+*.pyc
+.DS_Store
+
+# garble / cgo build leftovers
+build/
+.h
+*.h
+build_defaults_generated.go
+!tools/secure_arena.h
+!third_party/mbedtls/include/mbedtls/*.h
+!third_party/mbedtls/library/*.h
+
+# v3 build output (per-build keys and payload never enter git)
+work/
+build/
+payload_material.h
+payload.bin
+s[0-3].bin
+verify.json
+meta.json
+gcm3
+rtc_selftest
+*.o
+*.a

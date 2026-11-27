@@ -1,0 +1,585 @@
+# Runtime Edge Gateway (C-ABI Multi-Arch Edition)
+
+基于 Go 编译标准 C 动态库（`librt-x86.so` / `librt-arm.so`）的多协议单端口复用网关。核心调度、
+流量分发与前端伪装全部封装在原生动态库中，外层仅需极简启动器即可在 **Python** 或 **Node.js**
+容器里运行。
+
+---
+
+## 快速使用指南
+
+这一节面向直接使用，默认值已经配好。通常只需要选架构、上传文件、启动；不需要先读后面的设计文档。
+
+### 1. 获取 `.so`
+
+**自动构建**：push 到 `main` 会触发 Actions，成功后更新 Release `latest`。
+
+**手动构建**：
+
+1. 打开仓库的 **Actions** → **Build librt Dual-Arch** → **Run workflow**。
+2. 分支选 `main`；如果看不到输入框，刷新页面或重新进入 workflow（旧页面会缓存）。
+3. 按第 2 节填写参数，点 **Run workflow**。
+4. 等 **Publish Release** 变绿，到 **Releases → latest** 下载：
+
+| 机器架构 | 下载文件 |
+|---|---|
+| `x86_64` / `amd64` | `librt-x86.so` |
+| `aarch64` / `arm64` | `librt-arm.so` |
+
+用 `uname -m` 查看架构。两个文件都上传也可以，启动器会自动选择；文件名不要改。
+
+### 2. 手动构建参数怎么填
+
+| 输入 | 留空 / 默认 | 作用 |
+|---|---|---|
+| `enable_argo` | 默认开启 | Argo 总开关。关闭后只保留 VLESS-REALITY / Hysteria2 直连节点，订阅里不会出现 `vmess://` |
+| `argo_auth` | 留空 | 留空 = **临时 Argo**（quick tunnel，域名每次可能变化）；填 Cloudflare Tunnel token = 固定隧道 |
+| `argo_domain` | 留空 | 临时 Argo 留空即可；固定隧道填 Cloudflare 上配置的公开域名（不要带 `https://`） |
+| `argo_protocol` | `http2` | 一般保持 `http2`；网络特殊时再试 `quic` / `auto` |
+| `sub_path` | `/zhkarc` | 订阅路径；留空就是 `/zhkarc` |
+| `sub_token` | 空 | 留空 = 订阅不需要 token；填了以后访问订阅必须带 `?token=` |
+| `tg_chat_id` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
+| `tg_bot_token` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
+| `advanced_json` | 空 | 高级覆盖，不懂就留空；见下方示例 |
+
+**最常见的用法**：只保持 `enable_argo` 开启，其他全部留空，点运行。这样会得到临时 Argo、默认 `/zhkarc` 订阅路径和默认 Telegram 通知。
+
+**固定 Argo**：填写 `argo_auth` 和 `argo_domain`。长期使用建议固定隧道，因为临时隧道重启后域名可能变化。
+
+**关闭 Argo**：取消勾选 `enable_argo`。构建会写入 `DISABLE_ARGO=true`，只下发直连节点。
+
+**Telegram**：
+
+* `tg_chat_id` / `tg_bot_token` 留空时使用内置默认值，直接输入新值即可覆盖。
+* 关闭通知：在 `advanced_json` 填 `{"TG_NOTIFY":false}`。
+* 通知只在 Argo 隧道真正上线且订阅里出现 `vmess://` 后发送一次；进程重启后才会再次发送。
+* 通知内容包含直连订阅地址和完整 Base64 节点列表；复制整段 Base64 即可直接导入，节点标题使用地区前缀，例如 `US-VMESS`、`US-REALITY`、`US-HY2`。
+
+**高级覆盖示例**：
+
+```json
+{"CFIP":"1.2.3.4","AS_TAG":"US","TG_NOTIFY":false}
+```
+
+`cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`。前面的常用输入和 `enable_argo`
+优先于 `advanced_json` 里的同名键。所有构建参数都会写进 `.so`；运行时进程环境变量和
+`.c7` 仍然优先于构建默认值。
+
+> 每次手动构建都会更新 `latest`。如果只是测试关闭 Argo，注意不要覆盖生产在用的 `latest`。
+
+### 3. 部署和启动
+
+从仓库获取启动器：Python 用 `app.py`，Node.js 用 `index.js` + `package.json`。Release 里只有
+`.so`，启动器需要从仓库下载。
+
+**Python**（无第三方依赖）：
+
+```bash
+mkdir -p lrt && cd lrt
+# 放入 app.py 和对应架构的 .so
+SERVER_PORT=8080 python3 app.py
+```
+
+**Node.js**：
+
+```bash
+mkdir -p lrt && cd lrt
+# 放入 index.js、package.json 和对应架构的 .so
+npm install
+SERVER_PORT=8080 node index.js
+```
+
+* 翼龙面板：上传启动器和 `.so`，启动命令分别用 `python3 app.py` 或 `node index.js`；面板分配的端口会自动读取，一般不用手填。
+* 本地测试：`SERVER_PORT=8080` 只是示例，换成你的实际端口。
+* 需要在运行时临时改配置，可以直接设环境变量，例如 `ARGO_AUTH`、`ARGO_DOMAIN`、`SUB_PATH`、`SUB_TOKEN`、`TG_CHAT_ID`、`TG_BOT_TOKEN`、`DISABLE_ARGO`。
+
+### 4. 获取订阅并导入客户端
+
+启动后，订阅地址是：
+
+```text
+http://<服务器 IP>:<主端口>/<订阅路径>
+```
+
+主端口就是启动器监听的端口（默认 `3000`，翼龙面板则是分配端口）。默认订阅路径是 `/zhkarc`，例如：
+
+```text
+http://1.2.3.4:8080/zhkarc
+```
+
+如果构建时填了 `sub_token`，地址后面还要加：
+
+```text
+http://1.2.3.4:8080/zhkarc?token=<你的 token>
+```
+
+订阅接口在主端口上，**不要用 Argo 域名访问订阅**；Argo 只代理 vmess 的 WebSocket 端口。
+订阅返回的是 base64 节点列表，直接导入支持订阅的客户端即可；Telegram 通知里的 Base64 也可以直接复制导入。
+
+* Argo 开启且隧道上线时，订阅里会有 `vmess://`。
+* Argo 关闭或隧道未上线时，只有 VLESS-REALITY 和 Hysteria2 直连节点。
+* 节点标题默认是 `地区-协议`，例如 `US-VMESS`、`US-REALITY`、`US-HY2`。
+* 默认还会写一份节点文件到 `.tmp/session.tmp`，保留 180 秒；这只影响本地文件，不影响 HTTP 订阅。
+
+### 5. 常见问题
+
+**为什么订阅里没有 `vmess://`？**
+先确认 `enable_argo` 是开启的，并且隧道已经上线；临时隧道被限流或网络不通时不会下发 vmess。
+
+**Telegram 里的订阅地址打不开？**
+订阅走主端口，不要用 Argo 域名；确认 `http://服务器 IP:主端口/订阅路径` 能在公网访问，面板端口已放行。
+
+**为什么 Argo 域名每次都不一样？**
+`argo_auth` 留空时就是临时 Argo。需要固定域名就填 `argo_auth` 和 `argo_domain`。
+
+**节点标题里的地区怎么来的？**
+默认自动查询服务器 IP 的国家代码，标题写成 `US-VMESS` 这种格式；也可以用 `AS_TAG=US`
+或 `AS_TAG=example.com-US` 固定地区，`AS_TAG=0` 只保留协议名。
+
+**Telegram 没收到通知？**
+先等隧道上线；默认通知只发送一次。检查 `tg_chat_id` / `tg_bot_token`，或在 `advanced_json`
+里确认没有设置 `TG_NOTIFY:false`。改完参数需要重新构建并重新部署。
+
+**Actions 页面没有输入框？**
+刷新页面，确认选的是 `main` 分支和最新的 workflow 文件；旧标签页可能还是缓存版本。
+
+**想改参数但不想删除默认值？**
+Telegram 两个输入框默认就是空的，留空使用内置默认；直接输入新值即可。其他常用参数同理。
+
+---
+
+## 核心特性
+
+* **跨语言 C-ABI**
+  * 核心编译为 `c-shared`，loader 只导出 `rt_boot` / `rt_halt` / `rt_info` / `rt_flags`。
+  * 一个 `.so` 通吃 **Python 3.7 ～ 3.14+**（内置 `ctypes`）与 **Node.js 16 ～ 22+**（`koffi`）。
+* **单端口多协议复用**
+  * 主端口同时承载：TCP 伪装站点与订阅接口（HTTP）、VLESS-REALITY（6 字节 `ClientHello` 探测透明分流）、Hysteria2（同端口 UDP）。
+* **Argo 隧道（外部进程实现）**
+  * 固定 Token 隧道与免配置临时隧道都支持，**不依赖任何 sing-box 构建标签**。
+  * 详见下文《Argo 隧道》。
+* **全链路自愈**
+  * 隧道进程退出自动重连并指数退避；创建被限流（429）时退避 5 分钟，不刷日志。
+  * 引擎启动失败回滚状态，`rt_boot` 可以重试，不会出现「声称成功但没监听」。
+  * 订阅只在隧道**真的连上**时才下发节点。
+* **仿 Web 前端**
+  * 非代理 HTTP 请求回落到内置的 *Kestrel Studio* 页面，响应头伪装 `Server: nginx/1.24.0`；可用根目录 `index.html` 覆盖。
+* **持久化派生身份**
+  * UUID 基于容器特征派生或从 `config.env` 读取，持久化在运行目录，重启后节点配置不变。
+
+---
+
+## 演进记录与设计取舍
+
+这一节记录关键路线，方便以后改代码时少踩坑。
+
+| 阶段 | 做法 | 结果 / 取舍 |
+|---|---|---|
+| 早期 | 完整 sing-box 注册表 + garble | core 44.3 MB，`sagernet` / `sing-box` / `cloudflared` 等静态特征明显 |
+| 最小注册表 | 只注册 vless+reality、hysteria2、vmess+ws、direct、udp/https DNS | core 22.4 MB，三种自测场景和订阅内容都不丢 |
+| 构建后清理 | `scrub.py` 清 buildinfo 和厂商标记；自有协议名/标签用 `xd()` | 厂商标记归零；依赖库通用协议串仍保留 |
+| 封装 | zstd `-22 --long=21` + ChaCha20-Poly1305 + AES-256-GCM，四段乱序分片（v3） | 最终 x86 约 7 MB、arm 约 6.5 MB；每个构建重建全部密钥、nonce 和分片参数 |
+| 运行时 | 内存内三层解码 + zstd 展开，写入 seal 后的 memfd 再 `dlopen` | 不落盘；memfd 用伪装成常见库的名字；失败才回退 tmpfs |
+| 节点文件 | 默认 `.tmp/session.tmp`，固定 180 秒，到期后订阅请求不重建 | 只有进程重启才重新生成 |
+| 地区标签 | 节点标题使用国家/地区代码前缀，如 `US-VMESS` | 自动查询失败保留协议名；手动 `AS_TAG` 覆盖 |
+
+经验教训：
+
+* 默认值要符合使用预期：节点文件和 AS 标签默认开启，TTL 默认 180 秒，不要让用户再填变量。
+* TTL 要用固定 deadline，不要用文件 mtime；内容更新不能续期，删除后客户端请求不能重建文件。
+* `.c7` 会覆盖默认值；排查“为什么文件还在”先看进程环境变量和 `.c7` 里的 `SUB_FILE_TTL`。
+* `GARBLE_LITERALS=1` 能进一步打散字符串，但会把约 7 MB 的成品推到约 20 MB，不适合作为默认。
+* 不能直接逐字节替换 `hysteria2` / `reality` 等依赖库字符串，否则会破坏运行时解析。
+* memfd seal 只防写不防读；root/宿主机仍能读进程内存，每构建内嵌的 key 只抬高逆向下限，不是密钥保护方案。
+* 反调试门禁只对“调试器/注入”证据生效；虚拟化和小机器只记录不拦截，否则真机会被自己打死。
+* aarch64 自测偶发卡住先取消重跑；发布前必须等 crypto / pack / e2e 全部 job 绿。
+
+---
+
+## Argo 隧道
+
+### 为什么不用 sing-box 的 `cloudflared` 入站
+
+sing-box 从 v1.14 起确实有 `type: "cloudflared"` 入站（需 `-tags with_cloudflared`），但它是
+**远端托管隧道**：hostname 与 ingress 由 Cloudflare 边缘下发，连接器的本地配置不参与。
+
+而 `trycloudflare.com` 的临时隧道是**客户端托管**的 —— 源站由 `cloudflared --url` 在本地指定。
+那个入站既没有 `--url` 也没有 ingress 字段，于是边缘只拿到一个连接器、没有路由规则：
+
+* 日志停在 `connected to nrt01`，永远不出现 `Registered tunnel connection`；
+* 公网访问返回 **503**，但订阅里有节点 —— 就是「有节点却打不开」的真因。
+
+实测对照（同一网络、同一时刻）：
+
+| 客户端 | 结果 |
+|---|---|
+| 官方 client，`--protocol http2` | `Registered tunnel connection ... protocol=http2`，公网 200 |
+| sing-box `cloudflared` 入站 | 4 条连接均 connected，无 registered，公网 503 |
+
+所以本项目的隧道**一律由 Cloudflare 官方客户端以子进程方式运行**，核心库不链接任何隧道代码。
+
+### 两种模式
+
+| 模式 | 触发条件 | 子进程参数 |
+|---|---|---|
+| `fixed` | 配置了 `ARGO_AUTH` | `tunnel --no-autoupdate run`（token 走 `TUNNEL_TOKEN` 环境变量） |
+| `quick` | 未配置 `ARGO_AUTH` | `tunnel --no-autoupdate --config <rundir>/.c6`（源站地址写在配置文件里，不进 argv） |
+
+* 客户端首次启动自动下载（按 `runtime.GOARCH` 选架构，校验 ELF 头），落到运行目录下一个不含
+  客户端名字的隐藏文件；也可以用 `TUNNEL_BIN` 预先指定。
+* `fixed` 模式的 hostname 由运维在 Zero Trust 里配置，通过 `ARGO_DOMAIN` 传入。
+* `quick` 模式从客户端输出里解析出分配的域名。
+
+> **协议固定 http2。** 多数容器/免费 PaaS 屏蔽出站 UDP 7844，`auto` 每次都要先等 QUIC 握手超时
+> 才降级，隧道上线明显变慢甚至反复重连。需要时可用 `ARGO_PROTOCOL=quic` 覆盖。
+
+### 隐蔽性处理
+
+设计目标：**看文件、看进程表、看日志都不能一眼认出来。** 下面每一项都实测过，数字是同一台机
+器上的真实测量值。
+
+#### 0. 体积：只编进去用得到的东西
+
+标准 `include.Context()` 会把 sing-box 全部协议（wireguard、tailscale、tor、ssh、openvpn、
+naive、shadowtls、snell、tun、redirect…）的构造器都注册一遍。注册即「可达」，Go 链接器就会把这些
+依赖整棵树留在 `.so` 里，哪怕运行时根本不配置它们。
+
+`registry.go` 只注册本服务实际生成的三个入站（vless+reality、hysteria2、vmess+ws 作为 Argo 源站）、
+direct 出站，以及配置里用到的两种 DNS 传输（udp / https）。
+
+| 版本 | 体积 |
+|---|---|
+| 完整注册表 + garble | 41 MB |
+| **最小注册表 + garble + scrub** | **22.4 MB（core）** |
+| 再套 zstd + AES-GCM loader | **x86 7.3 MB / arm 6.6 MB** |
+
+功能零损失——自测的三种场景（临时隧道、隧道关闭、子进程回收）与订阅内容全部通过。
+
+> 没有用 UPX 之类的加壳压缩。它能把体积再压到个位数 MB，但会留下 `UPX!` 特征、需要运行时解压
+> stub，对「被翻文件时不要一眼认出来」这个目标来说是负收益。
+
+#### 1. 二进制静态特征
+
+`garble -tiny` 会打乱包路径、包级标识符和函数名；`tools/scrub.py` 再清掉残留的厂商标记和
+`.go.buildinfo` 段（这个段会让 `go version -m` 打印整棵依赖树）。本项目的协议/标签字面量
+另外用 `xd()` 异或存放；依赖库的通用协议字符串仍在，不能安全地逐字节替换。
+
+| 检测手段 | 加固前 | 加固后 |
+|---|---|---|
+| `strings \| grep sagernet` | 26872 | **0** |
+| `strings \| grep sing-box` | 11059 | **0** |
+| `strings \| grep cloudflared` | 3589 | **0** |
+| `strings \| grep argotunnel` | 1 | **0** |
+| `go version -m librt.so` | 打印完整依赖树 | `could not read Go buildinfo` |
+| 体积（core） | 44.3 MB | **22.4 MB** |
+
+> `strings | grep trycloudflare` 仍有 **1** 处：它是内嵌公共后缀表里 `entrycloudflare` 的子串，
+> 任何链接了域名匹配器的构建都有，不是真实信号。
+
+本项目自己的协议类型名和节点标签用 `xd()` 异或存放；sing-box 依赖库仍会带少量通用协议
+字符串（`hysteria2`、`vless`、`reality` 等），直接逐字节替换会破坏运行时解析。可选用
+`GARBLE_LITERALS=1` 做更彻底的字符串混淆，但最终体积会从约 7 MB 增到约 20 MB。
+
+#### 2. 文件系统
+
+运行目录里不再出现任何描述性文件名：
+
+```
+.local/state/.c1   # 证书
+.local/state/.c2   # 私钥
+.local/state/.c3   # cache
+.local/state/.c4   # 实例身份
+.local/state/.c5   # reality 密钥
+.local/state/.c6   # 隧道客户端配置
+```
+
+隧道客户端二进制保存为 `.sdXXXX`（名字由实例身份派生），不叫 cloudflared。旧版本留下的描述性
+文件名会在首次访问时自动迁移，不会丢身份。
+
+#### 3. 进程表
+
+```
+$ ps -o args= -p <pid>
+worker-1a2b3c4d --config /dev/shm/.9b9d7d65/.c6
+```
+
+只剩下一个名字和一个路径。客户端接受 `--config` 而不需要子命令，所以 `tunnel`、`--url`、
+`127.0.0.1:<port>`、`--protocol` 全都不在进程表里。具名隧道的 token 写进配置文件（0600），
+不再走 `--token`。
+
+* 进程名默认按实例身份派生为 `worker-<hash>`，各部署不同；`WORKER_NAME` 可覆盖。
+* 配置文件放在 `/dev/shm`（tmpfs），不落到容器可写层，重启即消失。
+* `Setsid` 脱离启动器的会话，`Pdeathsig=SIGKILL` 保证启动器被强杀时工作进程跟着退出——
+  否则会留下挂在 init 下的孤儿，那比一个正常的进程树显眼得多。
+
+> **为什么不伪装成内核线程。** 早期版本把 `argv[0]` 设成 `[kworker/u4:2]`，实测是净负收益：
+> 内核线程必须满足 `ppid==2`、`argv` 只有一项、`exe` 指向 `[kernel]`，三者对不上就等于当场
+> 承认"有人在刻意隐藏"。一个普通的、无聊的用户进程名反而不引人注意。
+
+> **为什么不做「启动后删除二进制」。** 有实现会在进程起来 90 秒后删掉工作目录，让磁盘上看不到
+> 几十 MB 的可执行文件。实测确实有效（目录清空、进程继续跑），但 `cp /proc/<pid>/exe` 能把二进制
+> 完整捞回来，md5 对得上——所以它只躲得过 `ls`/`strings`，躲不过 `ps`。代价是进程一旦崩溃就
+> 必须重新下载才能重启，对本项目这种客户端不划算。
+
+#### 3.1 核心库与隧道客户端
+
+核心库不再单独生成密封文件，而是压缩 + 三层加密后编进最终 loader（v3）；只有 Argo 客户端仍由核心密封到 `.c9`：
+
+| | 上传后 | 运行时 |
+|---|---|---|
+| 核心库 | `librt-x86.so` / `librt-arm.so` | 启动器按架构选择，`ctypes.CDLL` / `koffi.load` 直接加载 |
+| 隧道客户端 | 无 | `.c9`（随机字节），运行时解到 `.sdxxxx`，启动后 `unlink` |
+
+实现要点：
+
+* 启动器按 `platform.machine()` / `process.arch` 选架构，找不到对应文件就用目录里最大的 `.so`；符号名和文件名在启动器里是运行时解码出来的字节，文件里没有 `rt_boot` 这种可 grep 的串。
+* 最终 `.so` 是 loader：core 先 `zstd -22 --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组。磁盘上没有 magic、没有长度字段、没有明文 key。首次调用时在内存里反序剥三层，zstd 流式展开，写进 seal 后的 memfd 再 `dlopen`。
+* 每个构建重建 master key、salt、三个 nonce、分片边界和顺序，全部以掩码字节编进 loader。`tools/pack3.py` 和 `tools/loader.c` 是同一份布局的两端，`tools/verify_pack.py` 在 CI 里独立解码并比对 sha256，解不回去就构建失败。
+* memfd 名从常见库名里随机挑一个，seal 后 `dlopen("/proc/self/fd/N")`，随后关闭 fd。
+* 解码前先过环境门禁：`TracerPid`、`PTRACE_TRACEME`、`/proc/self/maps` 里的注入模块、`LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG`、environ 里的注入标记。命中就整段不执行，只返回一句通用错误——观察者看到的只是一个“在本机初始化失败”的库。
+* 配置读完之后，`ARGO_*` / `SUB_*` / `TG_*` / `TUNNEL_*` 等值在 environ 块里原地清零，argv 也被抹掉，`/proc/self/cmdline` 只剩解释器。
+
+> **安全边界**：`/proc/<pid>/maps` 仍会显示 `memfd:` 类型，root 仍能读 `/proc/<pid>/mem`。这套东西的目标是让“翻目录、扫字符串、看进程表、拖进 IDA 看 imports 和常量”全部落空，不是防有 root 的平台管理员或专业逆向。
+
+#### 4. 日志
+
+**默认输出就是普通服务的启动日志，没有任何一个词和隧道、节点、代理有关：**
+
+```
+[2026-11-24 19:17:49] [INFO] listening on :3000
+[2026-11-24 19:17:49] [INFO] service started (pid=16555, amd64)
+```
+
+后台工作进程的生命周期、重连、限流、握手结果**全部不打印**。要排查时设 `DEBUG_LOG=1`，
+这些信息才会以 `[DEBUG]` 出现在日志里；再叠加 `TUNNEL_DEBUG=1` 可连客户端原始输出一起看。
+
+即使开启调试，`logf` 仍会过一层 `redact()`：
+
+| 内容 | 替换为 |
+|---|---|
+| 隧道域名 | 只留前 4 字符 |
+| URL | `<url>` |
+| IPv4 | `x.x.x.x` |
+| `ARGO_AUTH` / `ARGO_DOMAIN` 原值 | `<token>` / `<host>` |
+| `TG_BOT_TOKEN` 原值 | `<token>` |
+| 客户端原始 stderr | 默认完全丢弃 |
+
+启动器（`app.py` / `index.js`）默认完全静默；`DEBUG_LOG=1` 时由核心输出调试日志，
+启动器不再解析或打印 `rt_info()`。
+
+#### 5. 配置文件不落明文
+
+`config.env` 首次读取后立刻用 AES-GCM 密封，改写成中性的 `.c7`，明文版本删除。
+旧部署里的 `config.env` 会在第一次启动时自动迁移。
+
+```
+$ ls -a
+.c7   .local/
+$ cat .c7
+enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
+```
+
+密钥是常量派生的，防的是「翻文件的人」——镜像层、支持包、`cat` 一眼看到 token 的场合。
+容器内任何进程都能推出同一把钥匙，所以它不是密钥保管方案。
+
+#### 6. 仍然做不到的（如实说明）
+
+* **网络层没有伪装。** 隧道走 `argotunnel.com:7844` / TLS SNI `trycloudflare.com`，这是协议
+  决定的，DPI 一条规则就能识别。本项目的隐蔽性只作用于「文件 / 进程 / 日志」。
+* 真要链路隐身，靠的是 **VLESS-REALITY 与 Hysteria2 直连**那两条：REALITY 被动探测下就是
+  正常 HTTPS，HY2 可开 salamander 抹包头。隧道被封时它们兜底——分层设计的意义在此，不要指望
+  隧道本身隐身。
+
+### 环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `ARGO_AUTH` | 固定隧道 token；留空则用临时隧道 |
+| `ARGO_DOMAIN` | 固定隧道的公开域名（模式 `fixed` 必填） |
+| `ARGO_PROTOCOL` | `http2`（默认）/ `quic` / `auto` |
+| `DISABLE_ARGO` | `true` 关闭隧道 |
+| `TUNNEL_BIN` | 指定已有的隧道客户端，跳过下载（别名 `CLOUDFLARED_BIN`） |
+| `WORKER_NAME` | 工作进程在进程表里的名字（默认按实例身份派生为 `worker-<hash>`） |
+| `IP_LOOKUP_ENDPOINTS` | 公网 IP 探测接口，逗号分隔（默认两个） |
+| `TUNNEL_DEBUG` | `1` 关闭日志脱敏，输出客户端原始行（仅调试用） |
+| `DEBUG_LOG` | `1` 打开后台工作进程的调试日志（默认完全静默） |
+| `CFIP` / `CFPORT` | 订阅里 vmess 节点使用的优选地址与端口 |
+| `HY2_OBFS` / `HY2_OBFS_PWD` / `HY2_SNI` | Hysteria2 伪装参数 |
+| `SUB_PATH` | 订阅路径，默认 `/zhkarc`；填了就用你填的（可带前导 `/`） |
+| `SUB_PATH_RANDOM` | `true` 时不使用 `/zhkarc`，改为按实例身份派生（重启不变、各部署不同） |
+| `SUB_TOKEN` | 设置后订阅必须带 `?token=`，否则一律 404 |
+| `TG_CHAT_ID` | Telegram 通知 chat ID；默认 `1461525118`；构建时留空 = 使用内置默认 |
+| `TG_BOT_TOKEN` | Telegram bot token；默认由 GitHub Actions 构建注入；构建时留空 = 使用内置默认 |
+| `TG_NOTIFY` | `0` / `false` / `off` 关闭通知；默认开启（需同时有 chat ID 和 token） |
+| `SUB_FILE` | 节点文件；默认开启并写到 `APP_BASE_DIR/.tmp/session.tmp`；`0`/`false`/`off` 关闭；也可填自定义路径（相对路径基于 `APP_BASE_DIR`） |
+| `SUB_FILE_TTL` | 节点文件保留秒数，默认 `180`；首次生成后固定到期删除，订阅请求不会重建，重启进程才会重新生成 |
+| `AS_TAG` | 节点标题的地区覆盖；默认自动查询 IP 的国家代码（如 `US`）；`0` 关闭，也可填 `US` 或 `example.com-US` 固定地区 |
+| `FORCE_UDP` | `1` 跳过出站 UDP 探测（默认即使探测失败也照常下发 hysteria2） |
+| `TUNNEL_PROXY` | 隧道出站代理，如 `http://user:pass@host:port`（一次设齐 HTTPS/HTTP/ALL_PROXY） |
+| `CONN_LIMIT` | 并发连接上限，默认 `256`；满载时回 503 而不是无限排队 |
+| `SERVER_IP` / `P_SERVER_IP` | 面板分配的公网 IP（优先于 IP 探测） |
+| `SERVER_PORT` / `P_SERVER_PORT` | 面板分配的端口 |
+
+Argo 隧道可用且订阅出现 `vmess://` 后，核心会向 `TG_CHAT_ID` 发送一次直连订阅 URL 和完整 Base64
+节点列表（不是解码后的链接，直接复制整段即可导入）；发送失败最多尝试 3 轮（每轮最多 3 次请求），
+进程重启后才会再次发送。`TG_NOTIFY=0` 可关闭。GitHub Actions 的构建默认值会写进 `.so`，运行时进程
+环境变量和 `.c7` 优先；离线自测默认设置 `TG_NOTIFY=0`。
+
+> 默认订阅路径就是 `/zhkarc`，升级后客户端不需要改。路径字符串在二进制里是异或
+> 混淆存放的，`strings librt-x86.so | grep zhkarc` 查不到。
+> 不希望 URL 里带固定词的话，设 `SUB_PATH_RANDOM=1` 换成派生路径。
+
+#### 节点文件（默认开启）
+
+默认就会生成节点文件，不需要额外配置。核心会把与订阅响应完全相同的 base64 内容写到
+`APP_BASE_DIR/.tmp/session.tmp`，权限 `0600`：
+
+```bash
+SUB_FILE=0                       # 关闭节点文件
+SUB_FILE=/dev/shm/session.tmp    # 或指定路径
+SUB_FILE_TTL=180                 # 默认 180 秒后删除
+```
+
+节点内容变化时会原子重写，但不会延长 TTL；同一内容不会重复覆盖。首次生成后固定保留
+`SUB_FILE_TTL` 秒，到期删除；删除后订阅请求只返回 HTTP 内容，不会重建文件。`service_stop`
+也会清理；后台每 5 秒按固定 deadline 兜底清理，因此重启后遗留的过期文件也会被删掉。
+文件模式和 HTTP 订阅可以同时使用，HTTP 订阅不会被关闭。
+
+> 如果超过 `SUB_FILE_TTL` 文件仍在，先检查 `.c7` 里的 `SUB_FILE_TTL`（进程环境变量优先）。
+
+节点标题默认使用地区代码前缀，例如 `US-HY2`、`US-REALITY`、`US-VMESS`。查询失败、使用内网/保留
+地址或没有国家代码时保持原来的 `HY2` / `REALITY` / `VMESS`。可用 `AS_TAG=0` 关闭查询，或用
+`AS_TAG=US`、`AS_TAG=example.com-US` 手动固定地区。
+
+### 排查
+
+`rt_info()` 返回 JSON（返回值需 `free()`），供调试或外部调用；启动器不再自动打印：
+
+```json
+{"running":true,"tunnel_mode":"quick","tunnel_up":true,
+ "tunnel_host":"abcd...","tunnel_pid":1234,
+ "sub_file_enabled":true,"sub_file_ttl":180,
+ "sub_file_present":true,"sub_file_age":12,
+ "argo_protocol":"http2","argo_configured":false}
+```
+
+* `tunnel_mode=""` → 隧道被禁用（`DISABLE_ARGO` 或配置缺失）；
+* `tunnel_up=false` 且一直在 `retry in ...` → 看 `[WARN]` 行，多半是网络或限流；
+* `tunnel_up=true` 但订阅没有 vmess → 检查 `CFIP` 与 `ARGO_DOMAIN`。
+
+---
+
+## 翼龙面板（Pterodactyl）
+
+容器有 cgroup 硬限（常见 128–512 MB / 1 核），而 Go 默认按**宿主机**的总内存和核数
+给自己定标。在 256 MB 的分配里它会朝 32 GB 机器的尺寸长堆，结果被 OOM kill —— 连一行
+日志都没有。
+
+启动时读一次配额并据此定标：
+
+| 来源 | 文件 | 动作 |
+|---|---|---|
+| 内存 v2 / v1 | `memory.max` / `memory.limit_in_bytes` | `SetMemoryLimit(0.62 × 限额)` |
+| CPU v2 / v1 | `cpu.max` / `cfs_quota_us` | `GOMAXPROCS = ceil(quota/period)`，最少 2 |
+
+显式 `GOMEMLIMIT` / `GOMAXPROCS` 优先，可覆盖。
+
+实测 256 MB 容器：空载 RSS 55 MB / 20 fd，压测 12000+ req/s 存活无 OOM。
+
+> 试过同时设 `GOGC=200`（想着"有 GOMEMLIMIT 兜底，放松 GC 省 CPU"），实测**更差**：
+> 峰值 RSS 126 → 166 MB，吞吐 16.8k → 15.0k req/s。已删除，只保留 GOMEMLIMIT。
+
+面板给的环境变量直接可用：`SERVER_IP` / `P_SERVER_IP` / `ALLOCATION_IP`、
+`SERVER_PORT` / `P_SERVER_PORT` / `PORT` / `ALLOCATION_PORT`。
+
+---
+
+## 编译
+
+```bash
+# 完整加固流水线（garble 混淆 + 段清理 + 校验）
+go install mvdan.cc/garble@v0.18.0   # 需要 Go >= 1.27
+./build.sh                            # -> librt-core-x86.so
+CORE=librt-core-x86.so OUT=librt-x86.so ./pack.sh
+
+# 只求能编，不要混淆
+GARBLE=0 ./build.sh
+
+# 可选：更彻底的字符串字面量混淆（最终体积约 20 MB，默认关闭）
+GARBLE_LITERALS=1 ./build.sh
+```
+
+* `with_quic` → hysteria2；`with_utls` → reality 与 vless-vision。
+* **不需要 `with_acme`**：证书全部自签，ACME provider 注册表是空的，带上只会白拉 certmagic/libdns。
+* **不要加 `with_reality_server`**：sing-box 1.14 起已并入 `with_utls`，带上会直接编译失败。
+* 隧道不需要任何标签。
+* `pack.sh` 需要 `gcc`、`ld`、`zstd`、`libzstd-dev`、`binutils` 和 `python3`：它压缩 + 三层加密 + 四段分片，再套进保持 C ABI 的 loader；首次调用时在内存里反向解码到 seal 后的 `memfd` 再 `dlopen`。静态链接 zstd 和 mbed TLS，目标机无需安装依赖。
+
+### GitHub Actions 手动构建参数
+
+`workflow_dispatch` 提供 9 个输入：`enable_argo`（默认开启）、`argo_auth`、`argo_domain`、
+`argo_protocol`、`sub_path`、`sub_token`、`tg_chat_id`、`tg_bot_token`、`advanced_json`。
+
+* `enable_argo` 是 Argo 总开关，默认开启；关闭后写入 `DISABLE_ARGO=true`，只保留直连节点，
+  优先级高于 `advanced_json` 里的同名键。
+* `argo_auth` / `argo_domain` 留空时使用临时 Argo（quick tunnel）；填固定 token 后使用固定隧道。
+* `tg_chat_id` / `tg_bot_token` 留空时使用 workflow 内置默认值，不需要先删除再填。
+* `cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`，例如
+  `{"CFIP":"1.2.3.4","AS_TAG":"US"}`。
+* 其余变量也放进 `advanced_json`（JSON 对象，值会转成字符串），同名时前面的常用输入优先。
+* 关闭 Telegram 通知：`advanced_json` 填 `{"TG_NOTIFY":false}`。
+
+构建步骤把这些值编码成 `BUILD_DEFAULTS_B64`，`build.sh` 生成 `build_defaults_generated.go`
+并编译进 core；最终 `.so` 再经过 zstd + AES-GCM 封装。默认 TG chat ID 和 bot token 已内置，
+push 构建和手动构建留空时都会使用同一默认值；要关闭通知用 `advanced_json` 的 `TG_NOTIFY`。
+私密仓库不要公开 workflow 文件。运行时进程环境变量和 `.c7` 仍优先于构建默认值。本地需要
+同样效果时：
+
+```bash
+BUILD_DEFAULTS_B64="$(printf '%s' '{"TG_CHAT_ID":"...","TG_BOT_TOKEN":"..."}' | base64 -w0)" ./build.sh
+```
+
+---
+
+## 自测
+
+```bash
+./tools/selftest.sh                 # 完全离线：本地桩客户端跑通全部路径
+```
+
+`selftest.sh` 会编译 `tools/stub_client.c`，把它当作隧道客户端喂给运行库，验证：隧道上线、
+订阅下发 vmess、关闭后子进程不残留、`DISABLE_ARGO` 时干净降级。
+
+需要真实网络时：
+
+```bash
+# 真实临时隧道 + 公网 WebSocket 升级验证（期望 400/101，不是 404/503）
+APP_BASE_DIR=/tmp/e2e SERVER_PORT=18310 python3 tools/e2e_tunnel.py librt-x86.so 18310
+```
+
+> 临时隧道共享 Cloudflare 公共配额（每 IP 有新建数量限制），密集重建会返回 429。
+> 长期使用请在 Zero Trust 建具名隧道，Public Hostname 指向 `http://127.0.0.1:<argoPort>`，
+> 把 token 填进 `ARGO_AUTH`。
+
+---
+
+## 仓库结构
+
+```text
+.
+├── core.go                     # Go 核心（编译为 librt-*.so，部署时无需上传）
+│                               #   含字节级 nginx 前端 + cgroup 配额自适应
+├── registry.go                 # 最小 sing-box 注册表（只注册用到的协议）
+├── app.py                      # Python 启动器（零第三方依赖）
+├── index.js                    # Node.js 启动器
+├── package.json                # Node.js 依赖声明（koffi）
+├── tools/
+│   ├── selftest.sh             # 离线自测
+│   ├── stub_client.c           # 自测用的桩隧道客户端
+│   ├── scrub.py                # 构建后处理：清 buildinfo 与厂商标记
+│   ├── verify_argo.py          # 直接调 C ABI 的基础校验
+│   └── e2e_tunnel.py           # 公网端到端校验
+├── build.sh                    # 构建（garble + scrub + 校验）
+├── .github/workflows/main.yml  # 双架构构建 + 自测 + 隐蔽性门禁 + Release
+└── README.md
+```

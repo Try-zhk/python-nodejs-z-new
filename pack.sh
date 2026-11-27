@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+#
+# Pack a built core .so into the stage-3 C ABI loader.
+#
+#   OUT=librt-core-x86.so ./build.sh
+#   CORE=librt-core-x86.so OUT=librt-x86.so ./pack.sh
+#
+# The result exports exactly four symbols (rt_boot, rt_halt, rt_info,
+# rt_flags). On first call it probes the environment, decrypts and decompresses
+# the core into a sealed memfd, dlopen()s it from there, and drops the tokens
+# from the environment block.
+#
+# Nothing about the payload layout is stable between builds: the master key,
+# salt, nonces, segment boundaries, segment order, junk tails and the mask
+# tables are all regenerated here, and every parameter is compiled into the
+# loader as masked bytes.
+#
+# Pipeline:
+#   1. zstd -22 --long=21        compress the core (2 MiB decoder window)
+#   2. ChaCha20-Poly1305         encrypt (middle layer)
+#   3. AES-256-GCM               encrypt again through mbedtls (outer layer)
+#   4. four shuffled segments    no magic bytes, no length field on disk
+#   5. verify_pack               decode it back independently, compare sha256
+#   6. postprocess + audit       strip, pad, marker-free gate
+#
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+ARCH="${ARCH:-$(uname -m)}"
+case "$ARCH" in
+x86_64 | amd64) ARCH=x86 ;;
+aarch64 | arm64) ARCH=arm ;;
+esac
+
+CORE="${CORE:-librt-core-${ARCH}.so}"
+OUT="${OUT:-librt-${ARCH}.so}"
+WORK="${WORK:-build/pack-${ARCH}}"
+
+[ -f "$CORE" ] || {
+	echo "FATAL: core library not found: $CORE" >&2
+	exit 1
+}
+
+for tool in cc ld python3 stat; do
+	command -v "$tool" >/dev/null 2>&1 || {
+		echo "FATAL: $tool not found" >&2
+		exit 1
+	}
+done
+
+ZSTD_BIN="${ZSTD_BIN:-$(command -v zstd || true)}"
+[ -n "$ZSTD_BIN" ] || {
+	echo "FATAL: zstd not found (apt-get install -y zstd)" >&2
+	exit 1
+}
+
+mkdir -p "$WORK/payload"
+
+MB_CFLAGS="-O2 -Ithird_party/mbedtls/include -Ithird_party/mbedtls/library"
+
+echo "== mbedtls (AES-GCM only)"
+bash tools/build_mbedtls.sh "$WORK/libmbedtls-lrt.a"
+
+echo "== gcm3 (AES-256-GCM helper)"
+# shellcheck disable=SC2086
+cc $MB_CFLAGS -o "$WORK/gcm3" tools/gcm3.c "$WORK/libmbedtls-lrt.a"
+
+echo "== payload (zstd -> chacha20-poly1305 -> aes-256-gcm -> 4 segments)"
+python3 tools/pack3.py --core "$CORE" --outdir "$WORK/payload" \
+	--gcm3 "$WORK/gcm3" --zstd "$ZSTD_BIN"
+
+echo "== segment objects"
+WORK_ABS="$(cd "$WORK" && pwd)"
+(
+	cd "$WORK/payload"
+	for k in 0 1 2 3; do
+		ld -r -b binary -o "$WORK_ABS/s$k.o" "s$k.bin"
+	done
+)
+
+echo "== link loader"
+RAW_SIZE="$(stat -c%s "$CORE")"
+cc -O2 -fPIC -shared -s \
+	-fvisibility=hidden \
+	-fno-asynchronous-unwind-tables -fno-unwind-tables \
+	-fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+	-DLOADER_RAW_SIZE="$RAW_SIZE" \
+	-I"$WORK/payload" \
+	-Itools \
+	-Ithird_party/mbedtls/include \
+	-Ithird_party/mbedtls/library \
+	-Wl,-z,relro,-z,now,-z,noexecstack \
+	-Wl,--exclude-libs,ALL \
+	-Wl,--build-id=none \
+	-Wl,--hash-style=gnu \
+	-Wl,-soname,libkestrel-rt.so \
+	-o "$OUT" \
+	tools/loader.c tools/rtc.c tools/guard.c tools/secure_arena.c \
+	"$WORK/s0.o" "$WORK/s1.o" "$WORK/s2.o" "$WORK/s3.o" \
+	"$WORK/libmbedtls-lrt.a" \
+	-Wl,-Bstatic -lzstd -Wl,-Bdynamic -ldl -pthread
+
+echo "== verify (independent decode)"
+python3 tools/verify_pack.py --dir "$WORK/payload" --core "$CORE" \
+	--gcm3 "$WORK/gcm3" --zstd "$ZSTD_BIN"
+
+echo "== postprocess"
+python3 tools/postprocess.py "$OUT" --require-tools
+
+echo "== audit"
+python3 tools/audit.py "$OUT" --strict
+
+# Per-build secrets: the verifier is done with them.
+rm -f "$WORK/payload/verify.json"
+
+echo "packed v3: $CORE ($(stat -c%s "$CORE") bytes) -> $OUT ($(stat -c%s "$OUT") bytes)"
