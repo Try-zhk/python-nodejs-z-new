@@ -98,13 +98,14 @@ PY
 		echo "FAIL: tampered payload unexpectedly succeeded" >&2
 		exit 1
 	fi
-	if ! grep -Eq '^error=(invalid|unavailable|resource|image|initialize)$' \
-		"$TMP/fail-first.log"; then
-		echo "FAIL: tampered payload did not produce a stable error" >&2
+	# A tampered container must stay quiet: rt_boot reports success and the
+	# loader answers the port with the static decoy instead of an error string.
+	if ! grep -Eq '^error=<missing>$' "$TMP/fail-first.log"; then
+		echo "FAIL: tampered payload produced a visible error" >&2
 		cat "$TMP/fail-first.log" >&2
 		exit 1
 	fi
-	echo "OK: tampered payload failed identically 5 times"
+	echo "OK: tampered payload answered silently 5 times"
 fi
 
 echo "OK: all selftest paths passed"
