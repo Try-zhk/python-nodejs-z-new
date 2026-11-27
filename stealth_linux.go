@@ -92,7 +92,15 @@ func stealthBoot() {
 	debug.SetTraceback("none")
 	_ = os.Setenv("GOTRACEBACK", "none")
 	C.drop_core_dumps()
-	scrubArgv()
+	/*
+	 * The argv rewrite is opt-in. It is the only step that writes into the
+	 * process's own stack, and note the ordering trap: drop_core_dumps() sets
+	 * PR_SET_DUMPABLE=0 first, which makes /proc/self/mem root-only, so for a
+	 * normal user this call could only ever be a no-op anyway.
+	 */
+	if strings.TrimSpace(os.Getenv("KSRT_HARDEN")) == "1" {
+		scrubArgv()
+	}
 	if name := strings.TrimSpace(os.Getenv("KS_PROC_NAME")); name != "" {
 		cs := C.CString(name)
 		C.set_comm(cs)

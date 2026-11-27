@@ -322,8 +322,22 @@ void gd_scrub_env(void)
 	int p;
 	size_t i;
 
+	char hard[16];
+
 	if (environ == NULL) {
 		return;
+	}
+	/*
+	 * Opt-in: PR_SET_DUMPABLE=0 already makes /proc/<pid>/environ unreadable to
+	 * every other user, so this is belt-and-braces. It stays available for
+	 * hosts where the operator wants the block itself emptied.
+	 */
+	gd_text(GS_ENV_HARDEN, hard, sizeof(hard));
+	{
+		const char *v = hard[0] != '\0' ? getenv(hard) : NULL;
+		if (v == NULL || v[0] != '1') {
+			return;
+		}
 	}
 	for (i = 0; environ[i] != NULL; i++) {
 		char *entry = environ[i];
