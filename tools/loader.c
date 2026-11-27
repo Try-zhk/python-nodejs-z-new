@@ -96,6 +96,15 @@
 #define M_CHK 108
 
 #define AAD_LEN 22
+
+/*
+ * rt_flags() bits above the gate mask (0x01..0x40, see guard.h). These say why
+ * the decoy is serving, which is the first question after "the site is up but
+ * the subscription is 404".
+ */
+#define RTF_DECOY 0x100
+#define RTF_FORCED 0x200
+#define RTF_DECODE_FAIL 0x400
 #define MAX_BLOB (64u << 20)
 
 /* Segment arrays emitted by pack.sh through `ld -r -b binary`. */
@@ -727,8 +736,16 @@ __attribute__((visibility("default"))) char *rt_boot(const char *profile)
 	 * answering like a static site, the launcher keeps its process alive, and
 	 * nothing says "there was a payload here that did not open".
 	 */
-	if (decoy_forced() || ensure_core() != 0) {
-		decoy_arm();
+	if (decoy_forced()) {
+		g_flags |= RTF_FORCED;
+	}
+	if (g_flags & RTF_FORCED || ensure_core() != 0) {
+		if (!(g_flags & RTF_FORCED)) {
+			g_flags |= RTF_DECODE_FAIL;
+		}
+		if (decoy_arm()) {
+			g_flags |= RTF_DECOY;
+		}
 		return NULL;
 	}
 	/*

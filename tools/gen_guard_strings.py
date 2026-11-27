@@ -84,6 +84,10 @@ PAIRS = [
     # has to answer like a boring static site (a closed port is a louder
     # signal than a static page).
     ("GS_LOG_DEBUG", "DEBUG_LOG"),
+    ("GS_ENV_GATE", "KSRT_GATE"),
+    ("GS_VAL_OFF", "off"),
+    ("GS_VAL_NORMAL", "normal"),
+
     ("GS_ENV_MODE", "KSRT_MODE"),
     ("GS_MODE_DECOY", "decoy"),
     ("GS_ENV_PORT1", "SERVER_PORT"),
