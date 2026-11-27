@@ -249,7 +249,9 @@ func maskHost(host string) string {
 }
 
 func (s *runtimeState) getEnv(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+	// A wiped environment block (see stealth_linux.go / the loader) leaves
+	// NUL-filled strings behind; those must look unset, not like a value.
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" && strings.IndexByte(v, 0) < 0 {
 		return v
 	}
 	s.mu.RLock()

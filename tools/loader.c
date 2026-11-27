@@ -702,11 +702,6 @@ static void load_once(void)
 	memset(c.mat, 0, sizeof(c.mat));
 	memset(&c, 0, sizeof(c));
 
-	if (g_handle != NULL) {
-		/* Tokens and profile strings live in this environment until the
-		 * core has read them; drop them from the block itself. */
-		gd_scrub_env();
-	}
 }
 
 static int ensure_core(void)

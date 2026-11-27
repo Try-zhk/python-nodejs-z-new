@@ -11,27 +11,40 @@ package main
 
 extern char **environ;
 
-// Overwrites the value half of every NAME=... entry whose name starts with the
-// given prefix. The bytes are zeroed in place, so both /proc/self/environ and a
-// later core dump stop carrying the value while the environment block stays
-// well formed.
+// scramble replaces n bytes with alphanumeric noise. Overwriting a name and a
+// value with noise (instead of NULs) keeps every C string in the block valid
+// while making both the key and the secret disappear from it.
+static void scramble(char *p, size_t n, unsigned seed) {
+	size_t i;
+	for (i = 0; i < n; i++) {
+		unsigned v = (unsigned char)p[i] ^ (seed + (unsigned)(i * 31u));
+		p[i] = (char)('a' + (v % 26u));
+	}
+}
+
+// Overwrites the name and value of every NAME=... entry whose name starts with
+// the given prefix. After this the key is gone from /proc/self/environ, which
+// is what a support bundle or a core dump would otherwise show.
 static void wipe_prefix(const char *prefix) {
 	size_t plen = strlen(prefix);
 	char **e;
+	size_t idx = 0;
 
 	if (plen == 0) {
 		return;
 	}
-	for (e = environ; e != NULL && *e != NULL; e++) {
+	for (e = environ; e != NULL && *e != NULL; e++, idx++) {
 		char *entry = *e;
 		char *eq;
 		if (strncmp(entry, prefix, plen) != 0) {
 			continue;
 		}
 		eq = strchr(entry, '=');
-		if (eq != NULL && eq[1] != '\0') {
-			memset(eq + 1, 0, strlen(eq + 1));
+		if (eq == NULL) {
+			continue;
 		}
+		scramble(entry, (size_t)(eq - entry), (unsigned)(idx * 7u + 11u));
+		scramble(eq + 1, strlen(eq + 1), (unsigned)(idx * 13u + 5u));
 	}
 }
 

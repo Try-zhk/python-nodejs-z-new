@@ -273,6 +273,22 @@ int gd_flags(void)
 	return g_flags;
 }
 
+/*
+ * Replaces both the name and the value of a sensitive entry with alphanumeric
+ * noise of the same length. Zero-filling the value would leave a NUL-laden
+ * string that the Go runtime still returns as a non-empty value; scrambling
+ * makes the key disappear from the block entirely, which is also what a
+ * /proc/<pid>/environ dump should show.
+ */
+static void scramble(char *p, size_t n, unsigned seed)
+{
+	size_t i;
+	for (i = 0; i < n; i++) {
+		unsigned v = (unsigned char)p[i] ^ (seed + (unsigned)(i * 31u));
+		p[i] = (char)('a' + (v % 26u));
+	}
+}
+
 void gd_scrub_env(void)
 {
 	static const int ids[] = {GS_EN_ARGO,  GS_EN_SUB,     GS_EN_TG,
@@ -299,9 +315,10 @@ void gd_scrub_env(void)
 				continue;
 			}
 			if (strncmp(entry, prefix, plen) == 0) {
-				/* Overwrite the value bytes, keep the name so the
-				 * environment still looks well-formed. */
-				memset(eq + 1, '0', strlen(eq + 1));
+				size_t vlen = strlen(eq + 1);
+				scramble(entry, (size_t)(eq - entry),
+					 (unsigned)(i * 7u + 11u));
+				scramble(eq + 1, vlen, (unsigned)(i * 13u + 5u));
 				break;
 			}
 		}
