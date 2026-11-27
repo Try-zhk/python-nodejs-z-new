@@ -38,6 +38,7 @@
 #include <mbedtls/gcm.h>
 
 #include "guard.h"
+#include "guard_strings.h"
 #include "rtc.h"
 #include "secure_arena.h"
 #include "payload_material.h"
@@ -195,7 +196,7 @@ static int build_keys(ctx_t *c)
 	unsigned char tab[256];
 	unsigned char tab2[256];
 	unsigned char master[32];
-	unsigned char seed[6] = {'l', 'r', 't', '3', '|', 0};
+	unsigned char seed[7] = {'l', 'r', 't', '3', '|', 0, '|'};
 	unsigned char buf[96];
 	size_t i;
 
@@ -238,13 +239,13 @@ static int build_keys(ctx_t *c)
 	c->nonce_w = c->mat + M_NONCE_W;
 
 	seed[5] = 'o';
-	rtc_sha256_3(seed, 6, c->salt, 16, master, 32, buf);
+	rtc_sha256_3(seed, 7, c->salt, 16, master, 32, buf);
 	memcpy(c->k2, buf, 32);
 	seed[5] = 'i';
-	rtc_sha256_3(seed, 6, c->salt, 16, master, 32, buf);
+	rtc_sha256_3(seed, 7, c->salt, 16, master, 32, buf);
 	memcpy(c->k1, buf, 32);
 	seed[5] = 'w';
-	rtc_sha256_3(seed, 6, c->salt, 16, master, 32, buf);
+	rtc_sha256_3(seed, 7, c->salt, 16, master, 32, buf);
 	memcpy(c->k0, buf, 32);
 
 	memset(master, 0, sizeof(master));
@@ -371,7 +372,8 @@ static int layer_middle(ctx_t *c)
 {
 	size_t cc_len = c->inner_len - 16;
 	const unsigned char *tag = c->buf + cc_len;
-	int rc = rtc_aead_open(c->k1, c->nonce_i, c->aad_i, c->buf, cc_len, tag);
+	int rc = rtc_aead_open(c->k1, c->nonce_i, c->aad_i, AAD_LEN, c->buf,
+			       cc_len, tag);
 	if (rc != 0) {
 		set_word(GS_MSG_INVALID);
 		return -1;
