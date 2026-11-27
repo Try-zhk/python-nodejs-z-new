@@ -63,6 +63,22 @@ jobs:
       - name: Install tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential python3
 
+      - name: Required sources are present
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in tools/rtc.c tools/rtc.h tools/rtc_selftest.c tools/guard.c \
+                   tools/guard.h tools/guard_strings.h tools/secure_arena.h \
+                   tools/gcm3.c tools/pack3.py tools/rtcrypto.py \
+                   tools/verify_pack.py tools/audit.py tools/postprocess.py \
+                   tools/gen_guard_strings.py pack.sh app.py index.js; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing tracked source: $f"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
       - name: C primitives (RFC 8439 vectors)
         run: |
           set -euo pipefail
@@ -230,7 +246,7 @@ jobs:
           if-no-files-found: error
 
   e2e:
-    name: Selftest (${{ matrix.target }})
+    name: Selftest (${{ matrix.arch }})
     needs: pack
     runs-on: ${{ matrix.os }}
     strategy:

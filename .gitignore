@@ -1,8 +1,12 @@
-# build output
+# build output (cgo header + linked artifacts)
 librt-*.so
 librt-*.h
 *.so
 *.h.part
+build_defaults_generated.go
+
+# cgo writes its header next to the package
+/.h
 
 # runtime state (never commit instance identity or cached certs)
 .cache/
@@ -24,16 +28,7 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# garble / cgo build leftovers
-build/
-.h
-*.h
-build_defaults_generated.go
-!tools/secure_arena.h
-!third_party/mbedtls/include/mbedtls/*.h
-!third_party/mbedtls/library/*.h
-
-# v3 build output (per-build keys and payload never enter git)
+# v3 build output: per-build keys and payload never enter git
 work/
 build/
 payload_material.h
@@ -45,3 +40,6 @@ gcm3
 rtc_selftest
 *.o
 *.a
+
+# NOTE: do not add a blanket "*.h" rule here. tools/rtc.h, tools/guard.h and
+# tools/guard_strings.h are source files and are required by pack.sh.
