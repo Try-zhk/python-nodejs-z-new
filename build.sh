@@ -37,7 +37,9 @@ SEED="${SEED:-}"
 LDFLAGS="${LDFLAGS:--s -w -buildid=}"
 # Only rt0/rt1/rt2 stay global in the core: a recovered payload should
 # carry no _cgoexp_* wrappers and no service_* names in .dynsym.
-EXPORT_MAP="${EXPORT_MAP:-tools/core_exports.map}"
+# cgo runs the external linker from a temp dir, so the script path has to be
+# absolute or ld cannot find it.
+EXPORT_MAP="${EXPORT_MAP:-$PWD/tools/core_exports.map}"
 LDFLAGS="$LDFLAGS -extldflags=-Wl,--version-script=$EXPORT_MAP"
 
 # with_reality_server was merged into with_utls in sing-box 1.14; keeping it
