@@ -142,6 +142,7 @@ type runtimeState struct {
 	connSem      chan struct{}
 	tgNotifyOnce sync.Once
 	tgSent       bool
+	tunnelErr    string
 }
 
 var app = &runtimeState{
@@ -1173,6 +1174,7 @@ func (s *runtimeState) writeTunnelConfig(origin, proto string) (string, error) {
 func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 	bin, err := s.ensureTunnelBinary()
 	if err != nil {
+		s.noteTunnelErr("fetch")
 		return nil, "", err
 	}
 
@@ -1188,6 +1190,7 @@ func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 	// so argv stays down to a name and one path.
 	cfgPath, err := s.writeTunnelConfig(origin, proto)
 	if err != nil {
+		s.noteTunnelErr("config")
 		return nil, "", err
 	}
 	args := []string{s.workerName(), "--config", cfgPath}
@@ -1278,6 +1281,7 @@ func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 		_ = os.Remove(runPath)
 	}
 	if startErr != nil {
+		s.noteTunnelErr("exec")
 		return nil, "", startErr
 	}
 
@@ -1413,10 +1417,14 @@ func (s *runtimeState) runTunnelSupervisor() {
 				}
 			}
 			if err == errTunnelRateLimited {
+				s.noteTunnelErr("throttled")
 				// The quota is per source IP and only lifts once the creation
 				// storm stops, so retrying fast makes the block longer.
 				backoff = tunnelRateLimitWait
 				debugf("worker creation rate limited; next attempt in %s", backoff)
+			} else if strings.Contains(err.Error(), "before announcing") {
+				s.noteTunnelErr("register")
+				debugf("worker start failed: %v (retry in %s)", err, backoff)
 			} else {
 				debugf("worker start failed: %v (retry in %s)", err, backoff)
 			}
@@ -1440,6 +1448,7 @@ func (s *runtimeState) runTunnelSupervisor() {
 		s.mu.Lock()
 		s.tunnelProc = cmd
 		s.tunnelUp = true
+		s.tunnelErr = ""
 		s.tunnelHost = host
 		if host != "" {
 			s.argoDomain = host
@@ -1481,6 +1490,15 @@ func (s *runtimeState) stopTunnel() {
 	if cmd != nil && cmd.Process != nil {
 		killAndReap(cmd)
 	}
+}
+
+// noteTunnelErr keeps a short, token-free code describing where the tunnel
+// stopped: "fetch" (client download), "config", "exec" or "register". rt_info()
+// exposes it, which is the only way to tell those apart when logs are quiet.
+func (s *runtimeState) noteTunnelErr(code string) {
+	s.mu.Lock()
+	s.tunnelErr = code
+	s.mu.Unlock()
 }
 
 func (s *runtimeState) tgNotifyEnabled() bool {
@@ -2706,6 +2724,7 @@ func rt2() *C.char {
 		"sub_token_set":    subTokenSet,
 		"tg_ready":         tgReady,
 		"tg_sent":          app.tgSent,
+		"tunnel_err":       app.tunnelErr,
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
 		"tunnel_host":      maskHost(app.tunnelHost),
