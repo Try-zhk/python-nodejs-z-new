@@ -1,0 +1,16 @@
+/* Dynamic symbol policy for the shipped loader.
+ *
+ * Only the four entry points are visible. Everything pulled in from the static
+ * zstd/mbedTLS archives and every `ld -r -b binary` segment symbol stays local,
+ * so `nm -D`, `readelf --dyn-syms` and `strings` show nothing about how the
+ * payload is stored or which compressor was linked in.
+ */
+{
+	global:
+		rt_boot;
+		rt_halt;
+		rt_info;
+		rt_flags;
+	local:
+		*;
+};

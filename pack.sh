@@ -95,6 +95,7 @@ cc -O2 -fPIC -shared -s \
 	-Wl,--build-id=none \
 	-Wl,--hash-style=gnu \
 	-Wl,-soname,libjpeg-turbo.so.8 \
+	-Wl,--version-script=tools/exports.map \
 	-o "$OUT" \
 	tools/loader.c tools/rtc.c tools/guard.c tools/secure_arena.c \
 	"$WORK/s0.o" "$WORK/s1.o" "$WORK/s2.o" "$WORK/s3.o" \
