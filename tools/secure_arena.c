@@ -44,17 +44,19 @@ static int g_initialized;
 static void raise_memlock_limit(void)
 {
 	struct rlimit rl;
-	if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0)
+	if (syscall(SYS_getrlimit, RLIMIT_MEMLOCK, &rl) != 0)
 		return;
 	if (rl.rlim_cur >= rl.rlim_max)
 		return;
 	rl.rlim_cur = rl.rlim_max;
-	(void)setrlimit(RLIMIT_MEMLOCK, &rl);
+	(void)syscall(SYS_setrlimit, RLIMIT_MEMLOCK, &rl);
 }
 
+/* Raw syscalls on purpose: undefined `mlock`/`madvise`/`setrlimit` names in
+ * .dynsym tell a reader exactly what this library cares about. */
 static int lock_region(void *addr, size_t len)
 {
-	if (mlock(addr, len) == 0) {
+	if (syscall(SYS_mlock, addr, len) == 0) {
 		g_locked += len;
 		return 0;
 	}
@@ -68,9 +70,9 @@ static int lock_region(void *addr, size_t len)
 
 static void protect_region(void *addr, size_t len)
 {
-	if (madvise(addr, len, MADV_DONTDUMP) != 0)
+	if (syscall(SYS_madvise, addr, len, MADV_DONTDUMP) != 0)
 		g_dontdump_fail++;
-	if (madvise(addr, len, MADV_WIPEONFORK) != 0)
+	if (syscall(SYS_madvise, addr, len, MADV_WIPEONFORK) != 0)
 		g_wipeonfork_fail++;
 }
 
@@ -87,9 +89,10 @@ void *secure_arena_alloc(size_t size)
 	if (size > SIZE_MAX - ARENA_ALIGN)
 		return NULL;
 	size_t total = ARENA_ALIGN + size;
-	void *base = mmap(NULL, total, PROT_READ | PROT_WRITE,
-			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (base == MAP_FAILED)
+	void *base = (void *)syscall(SYS_mmap, NULL, total,
+				     PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base == MAP_FAILED || (long)base < 0)
 		return NULL;
 	((arena_header *)base)->size = size;
 	(void)lock_region(base, total);
@@ -110,9 +113,15 @@ size_t secure_arena_wipe(void *ptr, void **base_out)
 	if (base_out != NULL)
 		*base_out = base;
 #ifndef ARENA_NO_WIPE
-	explicit_bzero(base, total);
+	{
+		volatile unsigned char *v = (volatile unsigned char *)base;
+		size_t i;
+		for (i = 0; i < total; i++) {
+			v[i] = 0;
+		}
+	}
 #endif
-	(void)munlock(base, total);
+	(void)syscall(SYS_munlock, base, total);
 	g_live -= size;
 	return total;
 }
@@ -123,7 +132,7 @@ void secure_arena_free(void *ptr)
 	size_t total = secure_arena_wipe(ptr, &base);
 	if (total == 0)
 		return;
-	(void)munmap(base, total);
+	(void)syscall(SYS_munmap, base, total);
 }
 
 size_t secure_arena_peak(void)

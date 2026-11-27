@@ -37,6 +37,7 @@
 
 #include <mbedtls/gcm.h>
 
+#include "decoy.h"
 #include "guard.h"
 #include "guard_strings.h"
 #include "rtc.h"
@@ -185,8 +186,10 @@ static void unmask_bytes(const unsigned char *src, unsigned char *dst, size_t n)
 static void harden_process(void)
 {
 	struct rlimit limit = {0, 0};
-	(void)setrlimit(RLIMIT_CORE, &limit);
-	(void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+	/* Raw syscalls: `setrlimit`/`prctl` imports are a fingerprint of their
+	 * own (they say "this library hides something in memory"). */
+	(void)syscall(SYS_setrlimit, RLIMIT_CORE, &limit);
+	(void)syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
 
 /* --- key material ------------------------------------------------------- */
@@ -719,8 +722,14 @@ __attribute__((visibility("default"))) char *rt_boot(const char *profile)
 {
 	char *err;
 
-	if (ensure_core() != 0) {
-		return strdup(g_error[0] != '\0' ? g_error : "unavailable");
+	/*
+	 * A failed decode must not look like a failure: the panel port keeps
+	 * answering like a static site, the launcher keeps its process alive, and
+	 * nothing says "there was a payload here that did not open".
+	 */
+	if (decoy_forced() || ensure_core() != 0) {
+		decoy_arm();
+		return NULL;
 	}
 	/*
 	 * Order matters: the core reads SUB_TOKEN / TG_BOT_TOKEN / ARGO_AUTH while
@@ -743,10 +752,13 @@ __attribute__((visibility("default"))) int rt_halt(void)
 
 __attribute__((visibility("default"))) char *rt_info(void)
 {
-	if (ensure_core() != 0) {
-		return NULL;
+	if (ensure_core() == 0) {
+		return g_diag();
 	}
-	return g_diag();
+	if (decoy_active()) {
+		return decoy_info_json();
+	}
+	return NULL;
 }
 
 __attribute__((visibility("default"))) int rt_flags(void)

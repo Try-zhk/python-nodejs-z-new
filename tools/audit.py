@@ -39,6 +39,13 @@ BANNED = [
 
 ALLOWED_EXPORTS = {"rt_boot", "rt_halt", "rt_info", "rt_flags"}
 
+# Undefined symbols that describe intent ("this library hides memory") are a
+# fingerprint of their own. They must be reached through syscall() instead.
+HYGIENE_IMPORTS = {
+    "mlock", "mlock2", "munlock", "munlockall", "madvise", "prctl",
+    "setrlimit", "explicit_bzero", "ptrace", "memfd_create", "mmap",
+}
+
 ASCII_RUN = re.compile(rb"[ -~]{6,}")
 
 
@@ -114,6 +121,37 @@ def dynsyms(data: bytes):
     return out
 
 
+def dynundef(data: bytes):
+    """Undefined dynamic symbols (imports) of an ELF64 .so."""
+    secs = elfsections(data)
+    if not secs:
+        return []
+    byname = {n: (o, s) for n, o, s in secs}
+    if ".dynsym" not in byname or ".dynstr" not in byname:
+        return []
+    sym_off, sym_size = byname[".dynsym"]
+    str_off, str_size = byname[".dynstr"]
+    dynstr = data[str_off:str_off + str_size]
+    out = []
+    for i in range(sym_size // 24):
+        base = sym_off + i * 24
+        (st_name,) = struct.unpack_from("<I", data, base)
+        (st_shndx,) = struct.unpack_from("<H", data, base + 6)
+        if st_name == 0 or st_shndx != 0:
+            continue
+        end = dynstr.find(b"\0", st_name)
+        out.append(dynstr[st_name:end].decode("latin-1"))
+    return out
+
+
+def check_imports(name: str, data: bytes, strict: bool, fails: list, notes: list) -> None:
+    imports = set(dynundef(data))
+    bad = sorted(imports & HYGIENE_IMPORTS)
+    if bad:
+        (fails if strict else notes).append(
+            "%s: hygiene imports in .dynsym: %s" % (name, ", ".join(bad)))
+
+
 def check_banned(name: str, data: bytes, fails: list) -> None:
     for token in BANNED:
         idx = data.find(token.encode())
@@ -181,6 +219,7 @@ def main() -> int:
         data = open(path, "rb").read()
         check_banned(path, data, fails)
         check_elf(path, data, args.strict, fails, notes)
+        check_imports(path, data, args.strict, fails, notes)
         check_strings(path, data, args.strict, fails, notes)
         notes.append("%s: %d bytes, entropy %.3f"
                      % (path, len(data), entropy(data)))

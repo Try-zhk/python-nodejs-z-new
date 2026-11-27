@@ -80,6 +80,48 @@ PAIRS = [
     ("GS_ABI_START", "rt0"),
     ("GS_ABI_STOP", "rt1"),
     ("GS_ABI_DIAG", "rt2"),
+    # Decoy responder: when the payload does not decode, the panel port still
+    # has to answer like a boring static site (a closed port is a louder
+    # signal than a static page).
+    ("GS_LOG_DEBUG", "DEBUG_LOG"),
+    ("GS_ENV_MODE", "KSRT_MODE"),
+    ("GS_MODE_DECOY", "decoy"),
+    ("GS_ENV_PORT1", "SERVER_PORT"),
+    ("GS_ENV_PORT2", "P_SERVER_PORT"),
+    ("GS_ENV_PORT3", "APP_PORT"),
+    ("GS_ENV_PORT4", "WEB_PORT"),
+    ("GS_DATE_FMT", "%s, %02d %s %d %02d:%02d:%02d GMT"),
+    ("GS_ETAG_VAL", "\"65a1b2c3-4a0\""),
+    ("GS_HTTP_OK",
+     "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nDate: %s\r\n"
+     "Content-Type: text/html\r\nContent-Length: %d\r\n"
+     "Last-Modified: %s\r\nConnection: close\r\nETag: %s\r\n"
+     "Accept-Ranges: bytes\r\n\r\n"),
+    ("GS_HTTP_404",
+     "HTTP/1.1 404 Not Found\r\nServer: nginx/1.24.0\r\nDate: %s\r\n"
+     "Content-Type: text/html\r\nContent-Length: %d\r\n"
+     "Connection: close\r\n\r\n"),
+    ("GS_HTML_404",
+     "<html><head><title>404 Not Found</title></head><body>"
+     "<center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0</center>"
+     "</body></html>"),
+    ("GS_DECOY_PAGE",
+     "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+     "<title>Kestrel Studio</title><meta name=\"viewport\" "
+     "content=\"width=device-width,initial-scale=1\">"
+     "<style>body{margin:0;font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;"
+     "color:#1c1c1e;background:#faf9f7}main{max-width:720px;margin:12vh auto;"
+     "padding:0 24px}h1{font-size:28px;letter-spacing:-0.02em;margin:0 0 8px}"
+     "p{color:#5b5b60;margin:0 0 14px}footer{margin-top:36px;font-size:13px;"
+     "color:#8a8a8f}</style></head><body><main><h1>Kestrel Studio</h1>"
+     "<p>Independent product design and engineering studio.</p>"
+     "<p>We build calm interfaces for teams that ship on a schedule.</p>"
+     "<footer>&copy; 2026 Kestrel Studio</footer></main></body></html>"),
+    ("GS_JS_RUN", "running"),
+    ("GS_JS_MODE", "mode"),
+    ("GS_JS_PORT", "port"),
+    ("GS_JS_TRUE", "true"),
+
 ]
 
 

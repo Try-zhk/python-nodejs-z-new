@@ -6,13 +6,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "guard_strings.h"
 
 #ifndef PR_SET_NAME
 #define PR_SET_NAME 15
+#endif
+#ifndef PR_SET_DUMPABLE
+#define PR_SET_DUMPABLE 4
 #endif
 
 extern char **environ;
@@ -320,5 +323,6 @@ void gd_name_thread(void)
 {
 	char name[32];
 	gd_text(GS_COVER_4, name, sizeof(name));
-	(void)prctl(PR_SET_NAME, name, 0, 0, 0);
+	/* syscall() keeps `prctl` out of the import table. */
+	(void)syscall(SYS_prctl, PR_SET_NAME, name, 0, 0, 0);
 }

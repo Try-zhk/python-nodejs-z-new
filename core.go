@@ -180,7 +180,16 @@ func (s *runtimeState) statePath(legacy string) string {
 	return current
 }
 
+// logf writes only when DEBUG_LOG is set: a container service that logs
+// nothing at all is unremarkable, while a service that announces itself with a
+// custom "[INFO]" format is one grep away from being identified.
+// logf writes only when DEBUG_LOG is set: a container that logs nothing is
+// unremarkable, while a service announcing itself with a custom format is one
+// grep away from being identified.
 func logf(level, format string, args ...interface{}) {
+	if !debugEnabled() {
+		return
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	fmt.Printf("[%s] [%s] %s\n", now, level, redact(fmt.Sprintf(format, args...)))
 }
