@@ -2663,6 +2663,7 @@ func rt2() *C.char {
 	app.subFileMu.Unlock()
 	out, _ := json.Marshal(map[string]interface{}{
 		"running":          app.running,
+		"port":             app.port,
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
 		"tunnel_host":      maskHost(app.tunnelHost),

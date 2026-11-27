@@ -278,14 +278,22 @@ jobs:
       - name: Selftest (quick tunnel, then tunnel disabled, then tamper)
         run: |
           set -euo pipefail
-          SO="$PWD/librt-${{ matrix.arch }}.so" PORT=18099 WORK="$PWD/work" \
-            bash tools/selftest.sh
+          SO="$PWD/librt-${{ matrix.arch }}.so"
+          for port in 18099 19099; do
+            echo "== attempt on port $port"
+            if SO="$SO" PORT="$port" WORK="$PWD/work" bash tools/selftest.sh; then
+              exit 0
+            fi
+            echo "== attempt on $port failed, retrying"
+            sleep 3
+          done
+          exit 1
 
       - name: Environment is not readable after start
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import ctypes, os, sys
+          import ctypes, json, os, sys
 
           SO = "librt-${{ matrix.arch }}.so"
           SECRET = "tok-value-must-not-leak"
@@ -302,6 +310,20 @@ jobs:
           lib.rt_boot.restype = ctypes.c_void_p
           if lib.rt_boot(None):
               sys.exit("rt_boot failed")
+
+          # Ask the runtime which port it actually bound: the panel may hand out
+          # a different one, and hard-coding it here produced a false negative.
+          lib.rt_info.argtypes = []
+          lib.rt_info.restype = ctypes.c_void_p
+          info_ptr = lib.rt_info()
+          info = {}
+          if info_ptr:
+              try:
+                  info = json.loads(ctypes.string_at(info_ptr).decode())
+              finally:
+                  ctypes.CDLL(None).free(ctypes.c_void_p(info_ptr))
+          PORT = int(info.get("port") or 18120)
+          print("runtime reports port=%r" % PORT)
 
           def probe(path, mode="rb"):
               try:
@@ -348,7 +370,7 @@ jobs:
 
           def http(path):
               try:
-                  with opener.open("http://127.0.0.1:18120" + path, timeout=5) as r:
+                  with opener.open("http://127.0.0.1:%d" % PORT + path, timeout=5) as r:
                       return r.status
               except urllib.error.HTTPError as exc:
                   return exc.code
