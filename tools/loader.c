@@ -292,10 +292,6 @@ static int collect(ctx_t *c)
 	size_t i;
 
 	for (i = 0; i < SEG_COUNT; i++) {
-		if (c->seg_len[i] > (size_t)(g_seg[i].e - g_seg[i].p)) {
-			set_word(GS_MSG_INVALID);
-			return -1;
-		}
 		off += c->seg_len[i];
 	}
 	if (off != c->blob_len) {
@@ -303,25 +299,34 @@ static int collect(ctx_t *c)
 		return -1;
 	}
 
+	/*
+	 * seg_len[i] is the length of payload segment i; seg_order[k] is the
+	 * payload position stored in s<k>.bin. Reassembly therefore walks the
+	 * payload positions and pulls each one out of the array that holds it,
+	 * truncating away that array's junk tail.
+	 */
 	for (i = 0; i < SEG_COUNT; i++) {
-		size_t pos;
-		for (pos = 0; pos < SEG_COUNT; pos++) {
-			if (c->seg_order[pos] == (unsigned char)i) {
+		size_t k;
+		size_t base = 0;
+		size_t j;
+
+		for (k = 0; k < SEG_COUNT; k++) {
+			if (c->seg_order[k] == (unsigned char)i) {
 				break;
 			}
 		}
-		if (pos == SEG_COUNT) {
+		if (k == SEG_COUNT) {
 			set_word(GS_MSG_INVALID);
 			return -1;
 		}
-		{
-			size_t base = 0;
-			size_t j;
-			for (j = 0; j < pos; j++) {
-				base += c->seg_len[j];
-			}
-			memcpy(c->buf + base, g_seg[i].p, c->seg_len[i]);
+		if (c->seg_len[i] > (size_t)(g_seg[k].e - g_seg[k].p)) {
+			set_word(GS_MSG_INVALID);
+			return -1;
 		}
+		for (j = 0; j < i; j++) {
+			base += c->seg_len[j];
+		}
+		memcpy(c->buf + base, g_seg[k].p, c->seg_len[i]);
 	}
 	return 0;
 }
