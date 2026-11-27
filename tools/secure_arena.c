@@ -146,32 +146,12 @@ size_t secure_arena_wipeonfork_fail(void)
 	return g_wipeonfork_fail;
 }
 
+/*
+ * Historically this function printed VmLck/MLOCK warnings to stderr. Those
+ * lines named the loader and opened /proc/self/status, which is exactly the
+ * pair of fingerprints the shipped object must not carry, so the counters are
+ * now queryable through the accessors below and nothing is written anywhere.
+ */
 void secure_arena_vmlck_check(void)
 {
-	FILE *f = fopen("/proc/self/status", "r");
-	if (f == NULL)
-		return;
-	char line[256];
-	unsigned long kb = 0;
-	while (fgets(line, sizeof(line), f) != NULL) {
-		if (sscanf(line, "VmLck: %lu kB", &kb) == 1)
-			break;
-	}
-	fclose(f);
-	if (g_mlock_fail != 0)
-		fprintf(stderr,
-			"loader: warning: mlock/mlock2 failed for %zu arena page(s)\n",
-			g_mlock_fail);
-	if (kb * 1024UL < (unsigned long)g_locked)
-		fprintf(stderr,
-			"loader: warning: VmLck=%lu kB, expected at least %zu bytes\n",
-			kb, g_locked);
-	if (g_dontdump_fail != 0)
-		fprintf(stderr,
-			"loader: warning: MADV_DONTDUMP failed for %zu arena page(s)\n",
-			g_dontdump_fail);
-	if (g_wipeonfork_fail != 0)
-		fprintf(stderr,
-			"loader: warning: MADV_WIPEONFORK failed for %zu arena page(s)\n",
-			g_wipeonfork_fail);
 }

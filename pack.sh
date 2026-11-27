@@ -94,7 +94,7 @@ cc -O2 -fPIC -shared -s \
 	-Wl,--exclude-libs,ALL \
 	-Wl,--build-id=none \
 	-Wl,--hash-style=gnu \
-	-Wl,-soname,libkestrel-rt.so \
+	-Wl,-soname,libjpeg-turbo.so.8 \
 	-o "$OUT" \
 	tools/loader.c tools/rtc.c tools/guard.c tools/secure_arena.c \
 	"$WORK/s0.o" "$WORK/s1.o" "$WORK/s2.o" "$WORK/s3.o" \

@@ -60,6 +60,13 @@ def main() -> int:
     if objcopy:
         for sec in (".comment", ".note.gnu.build-id", ".note.go.buildid"):
             run([objcopy, "-R", sec, args.file])
+        # ld -r -b binary exports _binary_sN_bin_{start,end,size} as GLOBAL.
+        # They are internal detail: turn them local so the dynamic symbol table
+        # shows nothing about how the payload is stored.
+        for k in range(4):
+            for suffix in ("start", "end", "size"):
+                run([objcopy, "--localize-symbol=_binary_s%d_bin_%s" % (k, suffix),
+                     args.file])
 
     # Fallback: blank any leftover .comment payload in place.
     data = bytearray(open(args.file, "rb").read())

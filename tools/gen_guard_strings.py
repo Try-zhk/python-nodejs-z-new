@@ -26,6 +26,9 @@ PAIRS = [
     ("GS_DMI_VEND", "/sys/class/dmi/id/sys_vendor"),
     ("GS_COMM", "/proc/self/comm"),
     ("GS_SELFEXE", "/proc/self/exe"),
+    ("GS_PROC_FD", "/proc/self/fd/"),
+    ("GS_TMP_DIR", "/tmp"),
+    ("GS_SHM_DIR", "/dev/shm"),
     # Debugger and instrumentation markers.
     ("GS_MK_FRIDA", "frida"),
     ("GS_MK_GUM", "gum-js-loop"),

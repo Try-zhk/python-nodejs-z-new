@@ -512,13 +512,22 @@ static int open_image(char *path, size_t path_len, int *is_memfd)
 
 	fd = (int)syscall(SYS_memfd_create, name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd >= 0) {
-		snprintf(path, path_len, "/proc/self/fd/%d", fd);
+		char base[32];
+		gd_text(GS_PROC_FD, base, sizeof(base));
+		snprintf(path, path_len, "%s%d", base, fd);
 		*is_memfd = 1;
 		return fd;
 	}
 
 	{
-		const char *dir = access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
+		char base[32];
+		char dir[32];
+		gd_text(GS_SHM_DIR, dir, sizeof(dir));
+		if (access(dir, W_OK) != 0) {
+			gd_text(GS_TMP_DIR, dir, sizeof(dir));
+		}
+		gd_text(GS_MSG_RESOURCE, base, sizeof(base));
+		(void)base;
 		snprintf(path, path_len, "%s/.k%05x", dir, (unsigned)(getpid() & 0xffff));
 		fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
 		while (fd < 0 && errno == EEXIST) {

@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
-#include <sys/ptrace.h>
 #include <unistd.h>
 
 #include "guard_strings.h"
@@ -144,16 +143,6 @@ static int probe_tracer(void)
 	return (*p != '0');
 }
 
-static int probe_ptrace(void)
-{
-	/* If this succeeds the process is not traced; detach immediately. */
-	if (ptrace(PTRACE_TRACEME, 0, (void *)1, (void *)0) == -1) {
-		return 1;
-	}
-	ptrace(PTRACE_DETACH, 0, (void *)1, (void *)0);
-	return 0;
-}
-
 static int probe_maps(void)
 {
 	static const int ids[] = {GS_MK_FRIDA, GS_MK_GUM, GS_MK_LINJECT,
@@ -249,9 +238,6 @@ int gd_probe(void)
 	int mask = 0;
 	if (probe_tracer()) {
 		mask |= GD_TRACER;
-	}
-	if (probe_ptrace()) {
-		mask |= GD_PTRACE;
 	}
 	if (probe_maps()) {
 		mask |= GD_MAPS;
