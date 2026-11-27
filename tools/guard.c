@@ -164,7 +164,19 @@ static int probe_env_knobs(void)
 	int i;
 	for (i = 0; i < (int)(sizeof(ids) / sizeof(ids[0])); i++) {
 		char name[64];
-		if (getenv(gd_text(ids[i], name, sizeof(name))) != NULL) {
+		const char *v;
+
+		if (gd_text(ids[i], name, sizeof(name))[0] == '\0') {
+			continue;
+		}
+		v = getenv(name);
+		/*
+		 * An EMPTY variable is the common case, not evidence: Docker images,
+		 * systemd units and panels all export LD_PRELOAD= with no value, and
+		 * getenv() still returns a pointer to "". Treating that as a preload
+		 * shim armed the decoy on ordinary hosts and took the tunnel down.
+		 */
+		if (v != NULL && v[0] != '\0') {
 			return 1;
 		}
 	}

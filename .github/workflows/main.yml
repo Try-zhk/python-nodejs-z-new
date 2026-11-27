@@ -501,6 +501,66 @@ jobs:
           print("telegram notify path verified")
           PY
 
+      - name: Gate reacts to real evidence only
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ctypes, json, os, subprocess, sys, textwrap
+
+          SO = os.path.abspath("librt-${{ matrix.arch }}.so")
+          RUNNER = textwrap.dedent("""
+              import ctypes, json, os, sys
+              lib = ctypes.CDLL(sys.argv[1])
+              lib.rt_flags.restype = ctypes.c_int
+              lib.rt_boot.argtypes = [ctypes.c_char_p]
+              lib.rt_boot.restype = ctypes.c_void_p
+              lib.rt_info.restype = ctypes.c_void_p
+              err = lib.rt_boot(None)
+              flags = lib.rt_flags()
+              ptr = lib.rt_info()
+              info = json.loads(ctypes.string_at(ptr).decode()) if ptr else {}
+              lib.rt_halt()
+              print(json.dumps({"flags": flags, "diag": info,
+                                "err": bool(err), "mode": info.get("mode")}))
+          """)
+
+          open("/tmp/gate_run.py", "w").write(RUNNER)
+
+          def run(env_overrides, port):
+              env = dict(os.environ)
+              env.update({"SERVER_PORT": str(port), "APP_BASE_DIR": "/tmp"})
+              env.pop("KSRT_GATE", None)
+              env.update(env_overrides)
+              out = subprocess.run([sys.executable, "/tmp/gate_run.py", SO],
+                                   capture_output=True, text=True, env=env)
+              if out.returncode != 0:
+                  sys.exit("runner failed: %s" % out.stderr[-500:])
+              return json.loads(out.stdout.strip().splitlines()[-1])
+
+          # 1. empty LD_PRELOAD is what Docker/panels export: must NOT veto
+          empty = run({"LD_PRELOAD": ""}, 18150)
+          print("empty LD_PRELOAD ->", empty)
+          if empty["flags"] & 0x100:
+              sys.exit("empty LD_PRELOAD armed the decoy (gate false positive)")
+
+          # 2. a real preload must veto and serve the decoy
+          real = run({"LD_PRELOAD": "/tmp/does-not-exist.so"}, 18151)
+          print("real LD_PRELOAD  ->", real)
+          if not (real["flags"] & 0x100) or real["mode"] != "decoy":
+              sys.exit("a real preload did not arm the decoy")
+
+          # 3. the valve must let it run anyway, evidence still recorded
+          valve = run({"LD_PRELOAD": "/tmp/does-not-exist.so", "KSRT_GATE": "off"},
+                      18152)
+          print("KSRT_GATE=off    ->", valve)
+          if valve["mode"] == "decoy":
+              sys.exit("KSRT_GATE=off did not override the veto")
+          if not (valve["flags"] & 0x08):
+              sys.exit("the valve lost the evidence bit (ld-preload)")
+
+          print("gate behaviour verified")
+          PY
+
   release:
     name: Publish Release
     needs: [crypto, pack, e2e]
