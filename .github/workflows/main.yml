@@ -486,7 +486,7 @@ jobs:
       - name: Telegram notify reaches the API (local capture)
         # A no-tunnel build never sends: the notify loop waits for a
         # vmess node, which can only exist once a tunnel registers.
-        if: ${{ inputs.enable_argo != false }}
+        if: ${{ github.event_name == 'push' || inputs.enable_argo != false }}
         env:
           SERVER_PORT: "18140"
           TUNNEL_BIN: ${{ github.workspace }}/work/stub_client
@@ -648,9 +648,12 @@ jobs:
     needs: [crypto, pack, e2e]
     # A no-tunnel build must not become `latest`: its payload cannot open a
     # tunnel at all. Artifacts stay on the run page for that variant.
+    # A no-tunnel build must not become `latest`: its payload cannot open a
+    # tunnel at all. `null != false` is false in GitHub expressions, so the
+    # event name is checked first.
     if: >-
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-      && inputs.enable_argo != false
+      && (github.event_name == 'push' || inputs.enable_argo != false)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
