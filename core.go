@@ -1630,12 +1630,37 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
-	// One monospace block: the client renders it as a tappable code field, so
-	// the whole Base64 blob copies with a single tap and is never auto-linked.
-	body := subscription
-	if link := s.subscriptionURL(); link != "" {
-		body = "<code>" + html.EscapeString(link) + "</code>\n\n" + body
+	/*
+	 * Country heading instead of a status line: the region comes from the
+	 * AS-lookup the node tags already use, so the message reads as a location
+	 * card rather than a service announcement.
+	 */
+	s.mu.RLock()
+	ip := s.serverIP
+	s.mu.RUnlock()
+	heading := regionFromASTag(s.asTagFor(ip))
+	if heading == "" {
+		heading = "NODE"
 	}
+
+	/*
+	 * Two separate monospace blocks, each its own tappable code field: one for
+	 * the subscription URL, one for the Base64 blob. A tap copies exactly that
+	 * block, and neither is ever auto-linked by the client.
+	 */
+	var b strings.Builder
+	b.WriteString(heading)
+	b.WriteString("\n\n")
+	if link := s.subscriptionURL(); link != "" {
+		b.WriteString("订阅:\n<code>")
+		b.WriteString(html.EscapeString(link))
+		b.WriteString("</code>\n\n")
+	}
+	b.WriteString("节点:\n<code>")
+	b.WriteString(subscription)
+	b.WriteString("</code>")
+	body := b.String()
+
 	form := url.Values{}
 	form.Set("chat_id", chatID)
 	form.Set("text", body)
