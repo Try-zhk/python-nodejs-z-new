@@ -1671,7 +1671,7 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
-	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendCopyMessage"
+	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendMessage"
 	client := &http.Client{Timeout: 20 * time.Second}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {

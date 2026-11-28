@@ -504,9 +504,30 @@ jobs:
           hits = []
 
           class Handler(BaseHTTPRequestHandler):
+              # Honest mock: enforce the real parameter sets so a wrong method
+              # fails HERE instead of only in production. copyMessage needs
+              # from_chat_id+message_id and rejects text; sendMessage needs
+              # chat_id+text.
               def do_POST(self):
                   n = int(self.headers.get("Content-Length") or 0)
                   body = self.rfile.read(n) if n else b""
+                  from urllib.parse import parse_qsl
+                  params = dict(parse_qsl(body.decode("utf-8", "replace")))
+                  if self.path.endswith("/sendCopyMessage"):
+                      if ("text" in params or "from_chat_id" not in params
+                              or "message_id" not in params):
+                          self.send_response(400)
+                          self.send_header("Content-Length", "2")
+                          self.end_headers()
+                          self.wfile.write(b"{}")
+                          return
+                  if self.path.endswith("/sendMessage"):
+                      if "chat_id" not in params or "text" not in params:
+                          self.send_response(400)
+                          self.send_header("Content-Length", "2")
+                          self.end_headers()
+                          self.wfile.write(b"{}")
+                          return
                   hits.append((self.path, body[:200]))
                   self.send_response(200)
                   self.send_header("Content-Length", "2")
@@ -541,7 +562,7 @@ jobs:
           if not hits:
               sys.exit("no Telegram POST arrived: the notify path is dead")
           path, body = hits[0]
-          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendCopyMessage" not in path:
+          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendMessage" not in path:
               sys.exit("POST path has the wrong bot token: %s" % path)
           if b"chat_id=1461525118" not in body or b"parse_mode=HTML" not in body:
               sys.exit("notify lost its chat id or parse mode")
