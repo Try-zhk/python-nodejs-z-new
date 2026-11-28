@@ -646,7 +646,11 @@ jobs:
   release:
     name: Publish Release
     needs: [crypto, pack, e2e]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    # A no-tunnel build must not become `latest`: its payload cannot open a
+    # tunnel at all. Artifacts stay on the run page for that variant.
+    if: >-
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+      && inputs.enable_argo != false
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
