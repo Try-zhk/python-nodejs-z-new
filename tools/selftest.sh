@@ -17,9 +17,43 @@ trap 'rm -rf "$TMP"' EXIT
 
 cc -O2 -Wall -Wextra -o "$TMP/stub_client" tools/stub_client.c
 
+# A build made with enable_argo=false has DISABLE_ARGO baked into the payload,
+# so the runtime can never start a tunnel: the tunnel phases are skipped and the
+# no-tunnel property is asserted instead.
+ARGO_ENABLED="${ARGO_ENABLED:-true}"
+
 # The environment is exported by the shell, not only by Python: the Go runtime
 # of a c-shared library is initialised at dlopen and is most reliable when the
 # values were already present when the interpreter started.
+if [ "$ARGO_ENABLED" = "false" ]; then
+	echo "selftest: no-tunnel build, tunnel phases skipped"
+	APP_BASE_DIR="$TMP/disabled" \
+		SERVER_PORT="$((PORT + 1))" \
+		DISABLE_ARGO="true" \
+		SERVER_IP="203.0.113.10" \
+		CFIP="203.0.113.10" \
+		SUB_PATH="selftest" \
+		SUB_FILE="0" \
+		AS_TAG="example.com-US" \
+		HY2_OBFS="false" \
+		TG_NOTIFY="0" \
+		python3 tools/selftest.py \
+			--lib "$SO" \
+			--port "$((PORT + 1))" \
+			--work "$TMP/disabled" \
+			--disable-argo
+
+	# The whole point of a no-tunnel build: the Cloudflare client is never
+	# fetched and never materialised on disk.
+	if [ -e "$TMP/disabled/.c9" ]; then
+		echo "FAIL: no-tunnel build materialised the tunnel client (.c9)" >&2
+		exit 1
+	fi
+	echo "OK: no-tunnel build did not touch the tunnel client"
+	echo "OK: all selftest paths passed"
+	exit 0
+fi
+
 echo "selftest: quick tunnel via stub client"
 APP_BASE_DIR="$TMP/quick" \
 	SERVER_PORT="$PORT" \

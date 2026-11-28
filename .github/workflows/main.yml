@@ -329,7 +329,9 @@ jobs:
           SO="$PWD/librt-${{ matrix.arch }}.so"
           for port in 18099 19099; do
             echo "== attempt on port $port"
-            if SO="$SO" PORT="$port" WORK="$PWD/work" bash tools/selftest.sh; then
+            if SO="$SO" PORT="$port" WORK="$PWD/work" \
+               ARGO_ENABLED="${{ inputs.enable_argo }}" \
+               bash tools/selftest.sh; then
               exit 0
             fi
             echo "== attempt on $port failed, retrying"
