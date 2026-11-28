@@ -104,6 +104,11 @@ jobs:
           python3 tools/gen_guard_strings.py > /tmp/guard_strings.h
           diff -u tools/guard_strings.h /tmp/guard_strings.h
 
+      - name: Host reachability report (informational)
+        run: |
+          set -euo pipefail
+          python3 tools/preflight.py || true
+
       - name: Tunnel client URL decodes and is reachable
         run: |
           set -euo pipefail
