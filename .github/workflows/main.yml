@@ -540,9 +540,9 @@ jobs:
           if not hits:
               sys.exit("no Telegram POST arrived: the notify path is dead")
           path, body = hits[0]
-          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendMessage" not in path:
+          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendCopyMessage" not in path:
               sys.exit("POST path has the wrong bot token: %s" % path)
-          if b"chat_id=1461525118" not in body:
+          if b"chat_id=1461525118" not in body or b"parse_mode=HTML" not in body:
               sys.exit("POST body lost the chat id")
           if "tg_sent" in info and info["tg_sent"] is not True:
               sys.exit("diag says tg_sent=%r" % info.get("tg_sent"))

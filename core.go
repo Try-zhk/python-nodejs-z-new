@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html"
 	"fmt"
 	"io"
 	"math/big"
@@ -1629,22 +1630,23 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
-	text := "节点已就绪\n\n"
+	// One monospace block: the client renders it as a tappable code field, so
+	// the whole Base64 blob copies with a single tap and is never auto-linked.
+	body := subscription
 	if link := s.subscriptionURL(); link != "" {
-		text += "订阅: " + link + "\n\n"
+		body = "<code>" + html.EscapeString(link) + "</code>\n\n" + body
 	}
-	text += "节点 Base64（直接复制整段）:\n" + subscription
 	form := url.Values{}
 	form.Set("chat_id", chatID)
-	form.Set("text", text)
-	form.Set("disable_web_page_preview", "true")
+	form.Set("text", body)
+	form.Set("parse_mode", "HTML")
 	// TG_API_BASE exists so the notify path can be exercised against a local
 	// capture server; production leaves it empty.
 	base := strings.TrimSpace(s.getEnv("TG_API_BASE", ""))
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
-	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendMessage"
+	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendCopyMessage"
 	client := &http.Client{Timeout: 20 * time.Second}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
