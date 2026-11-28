@@ -1644,21 +1644,22 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	}
 
 	/*
-	 * Two separate monospace blocks, each its own tappable code field: one for
-	 * the subscription URL, one for the Base64 blob. A tap copies exactly that
-	 * block, and neither is ever auto-linked by the client.
+	 * Two separate <pre> blocks. <pre> is the code BLOCK entity: Telegram
+	 * renders it with a "Copy code" button underneath, one tap copies the whole
+	 * block, and neither is ever auto-linked. (<code> would be inline code:
+	 * a small segment with no block and no copy button.)
 	 */
 	var b strings.Builder
 	b.WriteString(heading)
 	b.WriteString("\n\n")
 	if link := s.subscriptionURL(); link != "" {
-		b.WriteString("订阅:\n<code>")
+		b.WriteString("订阅:\n<pre>")
 		b.WriteString(html.EscapeString(link))
-		b.WriteString("</code>\n\n")
+		b.WriteString("</pre>\n\n")
 	}
-	b.WriteString("节点:\n<code>")
+	b.WriteString("节点:\n<pre>")
 	b.WriteString(subscription)
-	b.WriteString("</code>")
+	b.WriteString("</pre>")
 	body := b.String()
 
 	form := url.Values{}

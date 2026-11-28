@@ -569,8 +569,8 @@ jobs:
           # The body is application/x-www-form-urlencoded: <code> and the
           # CJK labels arrive percent-encoded, so unquote before asserting.
           text = unquote_plus(body.decode("utf-8", "replace"))
-          if "<code>" not in text or text.count("<code>") < 2:
-              sys.exit("notify lost the tappable code blocks")
+          if "<pre>" not in text or text.count("<pre>") < 2:
+              sys.exit("notify lost the <pre> blocks with the copy button")
           if "订阅" not in text and "节点" not in text:
               sys.exit("notify lost the block labels")
           if "tg_sent" in info and info["tg_sent"] is not True:
