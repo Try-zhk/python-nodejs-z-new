@@ -5,8 +5,8 @@
 #   OUT=librt-core-x86.so ./build.sh
 #   CORE=librt-core-x86.so OUT=librt-x86.so ./pack.sh
 #
-# The result exports exactly four symbols (rt_boot, rt_halt, rt_info,
-# rt_flags). On first call it probes the environment, decrypts and decompresses
+# The result exports exactly four symbols (jpeg_CreateDecompress, jpeg_destroy_decompress, jpeg_mem_src,
+# jpeg_std_error). On first call it probes the environment, decrypts and decompresses
 # the core into a sealed memfd, dlopen()s it from there, and drops the tokens
 # from the environment block.
 #

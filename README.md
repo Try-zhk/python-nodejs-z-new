@@ -365,7 +365,7 @@ worker-1a2b3c4d --config /dev/shm/.9b9d7d65/.c6
 | 客户端原始 stderr | 默认完全丢弃 |
 
 启动器（`app.py` / `index.js`）默认完全静默；`DEBUG_LOG=1` 时由核心输出调试日志，
-启动器不再解析或打印 `rt_info()`。
+启动器不再解析或打印 `jpeg_mem_src()`。
 
 #### 5. 配置文件不落明文
 
@@ -453,7 +453,7 @@ SUB_FILE_TTL=180                 # 默认 180 秒后删除
 
 ### 排查
 
-`rt_info()` 返回 JSON（返回值需 `free()`），供调试或外部调用；启动器不再自动打印：
+`jpeg_mem_src()` 返回 JSON（返回值需 `free()`），供调试或外部调用；启动器不再自动打印：
 
 ```json
 {"running":true,"tunnel_mode":"quick","tunnel_up":true,

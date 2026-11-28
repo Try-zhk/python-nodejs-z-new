@@ -98,7 +98,7 @@
 #define AAD_LEN 22
 
 /*
- * rt_flags() bits above the gate mask (0x01..0x40, see guard.h). These say why
+ * jpeg_std_error() bits above the gate mask (0x01..0x40, see guard.h). These say why
  * the decoy is serving, which is the first question after "the site is up but
  * the subscription is 404".
  */
@@ -727,7 +727,7 @@ static int ensure_core(void)
 
 /* --- exported ABI ------------------------------------------------------- */
 
-__attribute__((visibility("default"))) char *rt_boot(const char *profile)
+__attribute__((visibility("default"))) char *jpeg_CreateDecompress(const char *profile)
 {
 	char *err;
 
@@ -759,7 +759,7 @@ __attribute__((visibility("default"))) char *rt_boot(const char *profile)
 	return err;
 }
 
-__attribute__((visibility("default"))) int rt_halt(void)
+__attribute__((visibility("default"))) int jpeg_destroy_decompress(void)
 {
 	if (g_handle == NULL) {
 		return 0;
@@ -767,7 +767,7 @@ __attribute__((visibility("default"))) int rt_halt(void)
 	return g_stop();
 }
 
-__attribute__((visibility("default"))) char *rt_info(void)
+__attribute__((visibility("default"))) char *jpeg_mem_src(void)
 {
 	/*
 	 * The decoy answer comes first on purpose: asking ensure_core() here would
@@ -783,7 +783,7 @@ __attribute__((visibility("default"))) char *rt_info(void)
 	return NULL;
 }
 
-__attribute__((visibility("default"))) int rt_flags(void)
+__attribute__((visibility("default"))) int jpeg_std_error(void)
 {
 	(void)ensure_core();
 	return g_flags;

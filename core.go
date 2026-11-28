@@ -1499,7 +1499,7 @@ func (s *runtimeState) stopTunnel() {
 }
 
 // noteTunnelErr keeps a short, token-free code describing where the tunnel
-// stopped: "fetch" (client download), "config", "exec" or "register". rt_info()
+// stopped: "fetch" (client download), "config", "exec" or "register". jpeg_mem_src()
 // exposes it, which is the only way to tell those apart when logs are quiet.
 func (s *runtimeState) noteTunnelErr(code string) {
 	s.mu.Lock()
@@ -1507,13 +1507,27 @@ func (s *runtimeState) noteTunnelErr(code string) {
 	s.mu.Unlock()
 }
 
+// tgCreds resolves the chat id and bot token with the documented precedence:
+// environment > .c7 (already merged into envOverrides) > the compiled defaults.
+func (s *runtimeState) tgCreds() (string, string) {
+	chat := strings.TrimSpace(s.getEnv("TG_CHAT_ID", ""))
+	token := strings.TrimSpace(s.getEnv("TG_BOT_TOKEN", ""))
+	if chat == "" {
+		chat = xd(tgDefChatKey, tgDefChatEnc)
+	}
+	if token == "" {
+		token = xd(tgDefTokenKey, tgDefTokenEnc)
+	}
+	return chat, token
+}
+
 func (s *runtimeState) tgNotifyEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(s.getEnv("TG_NOTIFY", "1"))) {
 	case "0", "false", "no", "off":
 		return false
 	}
-	return strings.TrimSpace(s.getEnv("TG_CHAT_ID", "")) != "" &&
-		strings.TrimSpace(s.getEnv("TG_BOT_TOKEN", "")) != ""
+	chat, token := s.tgCreds()
+	return chat != "" && token != ""
 }
 
 func (s *runtimeState) startTelegramNotify() {
@@ -1611,8 +1625,7 @@ func (s *runtimeState) subscriptionURL() string {
 }
 
 func (s *runtimeState) sendTelegramNotification(subscription string) error {
-	token := strings.TrimSpace(s.getEnv("TG_BOT_TOKEN", ""))
-	chatID := strings.TrimSpace(s.getEnv("TG_CHAT_ID", ""))
+	chatID, token := s.tgCreds()
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
@@ -2573,7 +2586,7 @@ func rt0(profile *C.char) *C.char {
 
 	app.loadProfileAndEnvFile(pStr)
 	app.initConfig()
-	// The environment block is scrubbed by the loader once rt_boot() returns
+	// The environment block is scrubbed by the loader once jpeg_CreateDecompress() returns
 	// (guard.c gd_scrub_env): at that point every value has been read into
 	// envOverrides, so blanking the tokens cannot take a setting with it.
 	if err := app.ensureKeysAndCerts(); err != nil {

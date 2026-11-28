@@ -22,9 +22,9 @@ def main():
     os.environ.setdefault("APP_BASE_DIR", os.path.dirname(os.path.abspath(args.lib)))
     os.environ.setdefault("SERVER_PORT", "18188")
     lib = ctypes.CDLL(os.path.abspath(args.lib))
-    lib.rt_boot.argtypes = [ctypes.c_char_p]
-    lib.rt_boot.restype = ctypes.c_void_p
-    ptr = lib.rt_boot(None)
+    lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
+    lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
+    ptr = lib.jpeg_CreateDecompress(None)
     if not ptr:
         print("error=<missing>")
         return 1

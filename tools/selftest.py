@@ -50,7 +50,7 @@ def take_string(ptr):
 
 
 def diag(lib):
-    fn = lib.rt_info
+    fn = lib.jpeg_mem_src
     fn.argtypes = []
     fn.restype = ctypes.c_void_p
     ptr = fn()
@@ -60,7 +60,7 @@ def diag(lib):
     try:
         return json.loads(raw)
     except ValueError:
-        raise SystemExit("rt_info returned non-JSON: %r" % raw)
+        raise SystemExit("jpeg_mem_src returned non-JSON: %r" % raw)
 
 
 def wait_for(what, fn, timeout):
@@ -156,14 +156,14 @@ def main():
         os.environ.pop("DISABLE_ARGO", None)
 
     lib = ctypes.CDLL(lib_path)
-    lib.rt_boot.argtypes = [ctypes.c_char_p]
-    lib.rt_boot.restype = ctypes.c_void_p
-    lib.rt_halt.argtypes = []
-    lib.rt_halt.restype = ctypes.c_int
+    lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
+    lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
+    lib.jpeg_destroy_decompress.argtypes = []
+    lib.jpeg_destroy_decompress.restype = ctypes.c_int
 
-    err = lib.rt_boot(None)
+    err = lib.jpeg_CreateDecompress(None)
     if err:
-        raise SystemExit("rt_boot failed: %s" % take_string(err))
+        raise SystemExit("jpeg_CreateDecompress failed: %s" % take_string(err))
 
     try:
         wait_port(args.port, 30)
@@ -270,10 +270,10 @@ def main():
             if info.get("tunnel_up") is not True:
                 raise SystemExit("diag says tunnel_up=%r" % info.get("tunnel_up"))
     finally:
-        lib.rt_halt()
+        lib.jpeg_destroy_decompress()
 
     if diag(lib).get("running") is not False:
-        raise SystemExit("service still running after rt_halt")
+        raise SystemExit("service still running after jpeg_destroy_decompress")
 
     if args.stub:
         deadline = time.time() + 10
@@ -282,7 +282,7 @@ def main():
             time.sleep(0.1)
             remaining = stub_pids(args.stub)
         if remaining:
-            raise SystemExit("stub tunnel children survived rt_halt: %r"
+            raise SystemExit("stub tunnel children survived jpeg_destroy_decompress: %r"
                              % remaining)
 
     print("OK: %s (port %d, %s)"

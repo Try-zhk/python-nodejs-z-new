@@ -39,20 +39,20 @@ def main():
     args = ap.parse_args()
 
     lib = ctypes.CDLL(os.path.abspath(args.lib))
-    lib.rt_boot.argtypes = [ctypes.c_char_p]
-    lib.rt_boot.restype = ctypes.c_void_p
-    lib.rt_halt.argtypes = []
-    lib.rt_halt.restype = ctypes.c_int
+    lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
+    lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
+    lib.jpeg_destroy_decompress.argtypes = []
+    lib.jpeg_destroy_decompress.restype = ctypes.c_int
 
-    err = lib.rt_boot(None)
+    err = lib.jpeg_CreateDecompress(None)
     if err:
-        sys.exit("rt_boot failed: %s" % take(err))
+        sys.exit("jpeg_CreateDecompress failed: %s" % take(err))
 
     deadline = time.time() + args.timeout
     while time.time() < deadline and not os.path.exists(args.dump):
         time.sleep(0.1)
     if not os.path.exists(args.dump):
-        lib.rt_halt()
+        lib.jpeg_destroy_decompress()
         sys.exit("tunnel child never started (no dump at %s)" % args.dump)
 
     time.sleep(0.3)
@@ -76,7 +76,7 @@ def main():
     if "tunnel" not in argv or "run" not in argv:
         problems.append("named tunnel did not pass `tunnel run`")
 
-    lib.rt_halt()
+    lib.jpeg_destroy_decompress()
     if problems:
         for p in problems:
             print("FAIL: %s" % p)

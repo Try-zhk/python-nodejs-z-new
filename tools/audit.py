@@ -37,7 +37,7 @@ BANNED = [
     "g_key_shards", "LOADER_RAW_SIZE", "decompress", "decrypt",
 ]
 
-ALLOWED_EXPORTS = {"rt_boot", "rt_halt", "rt_info", "rt_flags"}
+ALLOWED_EXPORTS = {"jpeg_CreateDecompress", "jpeg_destroy_decompress", "jpeg_mem_src", "jpeg_std_error"}
 
 # Undefined symbols that describe intent ("this library hides memory") are a
 # fingerprint of their own. They must be reached through syscall() instead.

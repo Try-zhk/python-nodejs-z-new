@@ -7,10 +7,10 @@
  */
 {
 	global:
-		rt_boot;
-		rt_halt;
-		rt_info;
-		rt_flags;
+		jpeg_CreateDecompress;
+		jpeg_destroy_decompress;
+		jpeg_mem_src;
+		jpeg_std_error;
 	local:
 		*;
 };
