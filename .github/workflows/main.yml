@@ -484,6 +484,9 @@ jobs:
           PY
 
       - name: Telegram notify reaches the API (local capture)
+        # A no-tunnel build never sends: the notify loop waits for a
+        # vmess node, which can only exist once a tunnel registers.
+        if: ${{ inputs.enable_argo != false }}
         env:
           SERVER_PORT: "18140"
           TUNNEL_BIN: ${{ github.workspace }}/work/stub_client
