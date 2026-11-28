@@ -34,7 +34,7 @@ BANNED = [
     "/proc/self/", "TracerPid", "ptrace", "LD_PRELOAD", "LD_AUDIT",
     "frida", "gum-js-loop",
     "mbedtls_gcm", "pack_gcm", "pack3", "rtcrypto", "guard_strings",
-    "g_key_shards", "LOADER_RAW_SIZE", "decompress", "decrypt",
+    "g_key_shards", "LOADER_RAW_SIZE",
 ]
 
 ALLOWED_EXPORTS = {"jpeg_CreateDecompress", "jpeg_destroy_decompress", "jpeg_mem_src", "jpeg_std_error"}

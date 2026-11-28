@@ -37,6 +37,11 @@ on:
       tg_bot_token:
         description: "Telegram bot token；留空 = 使用内置默认"
         required: false
+      hard_literals:
+        description: "加密 Go 字面量（体积约 3 倍，小内存机器慎开）"
+        required: false
+        type: boolean
+        default: false
       advanced_json:
         description: "高级覆盖 JSON；不懂请留空（可填 CFIP、AS_TAG、TG_NOTIFY）"
         required: false
@@ -219,7 +224,7 @@ jobs:
           # Encrypt Go string literals at build time: protocol names,
           # config templates and hint messages stop being readable in
           # the recovered payload.
-          GARBLE_LITERALS: "1"
+          GARBLE_LITERALS: ${{ inputs.hard_literals && '1' || '0' }}
         run: |
           set -euo pipefail
           OUT="librt-core-${{ matrix.arch }}.so" bash build.sh
