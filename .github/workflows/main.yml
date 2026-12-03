@@ -683,6 +683,19 @@ jobs:
           rm -f libcodec.so libfetch.so
           ls -l *.bin
 
+      - name: Smoke the sealed fetch module in this process
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+          import modload
+          lib = modload.open_module("libfetch.bin", name="fetch")
+          for sym in ("cf_start", "cf_stop", "cf_host"):
+              getattr(lib, sym)
+          print("sealed module -> memfd -> dlopen: symbols present")
+          PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: helpers

