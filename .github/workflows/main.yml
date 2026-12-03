@@ -661,7 +661,7 @@ jobs:
           CGO_ENABLED=1 go build -buildmode=c-shared -o libcodec.so .
           (
             cd tunnelwrap
-            go get github.com/cloudflare/cloudflared@latest
+            # Pinned in go.mod: master's quic-go fork outran this graph.
             go mod tidy -e || true
             CGO_ENABLED=1 go build -mod=mod -buildmode=c-shared -o ../libfetch.so .
           )
