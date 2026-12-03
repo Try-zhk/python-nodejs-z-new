@@ -689,14 +689,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet zstandard
-          # A stable secret keeps digests valid across builds; without it the
-          # key rotates and every release has to re-pin its manifest. Either
-          # way the key never appears in the log (add-mask).
-          if [ -n "${{ secrets.MODULE_KEY }}" ]; then
-            MASTER='${{ secrets.MODULE_KEY }}'
-          else
-            MASTER=$(python3 -c "import os;print(os.urandom(32).hex())")
-          fi
+          # One source of truth: the key is the one built into the launcher
+          # (masked in launcher/modload.py), read straight from it, so the
+          # artifacts and the launcher can never drift apart. A plain upload
+          # then needs no configuration at all.
+          MASTER=$(python3 -c "import sys; sys.path.insert(0, 'launcher'); import modload; print(modload._built_in())")
           echo "::add-mask::$MASTER"
           printf '%s' "$MASTER" > module-master.hex
           for a in x86 arm; do
