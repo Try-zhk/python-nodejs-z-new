@@ -3,6 +3,19 @@ name: Build runtime
 on:
   push:
     branches: [main, master]
+    # Build only when something that ends up inside the artifacts changes.
+    # Launcher edits, README tweaks and manifest pins do not recompile Go and
+    # do not republish the release; workflow_dispatch always can.
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'tunnelwrap/**'
+      - 'tools/**'
+      - 'third_party/**'
+      - 'pack.sh'
+      - 'build.sh'
+      - '.github/workflows/main.yml'
   workflow_dispatch:
     inputs:
       enable_argo:
