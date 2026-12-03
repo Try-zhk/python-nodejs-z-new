@@ -719,8 +719,8 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "launcher")
-          import modload
-          lib = modload.open_module("fetch-x86.bin", name="fetch")
+          import app
+          lib = app.open_module("fetch-x86.bin", name="fetch")
           for sym in ("cf_start", "cf_stop", "cf_host"):
               getattr(lib, sym)
           print("sealed module -> dlopen: symbols present")
