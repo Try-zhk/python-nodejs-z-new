@@ -80,7 +80,7 @@ jobs:
                    tg_defaults.go \
                    tools/guard_logic.c tools/guard_logic.h \
                    tools/guard_logic_test.c tools/decoy.c \
-                   tools/core_exports.map pack.sh app.py index.js; do
+                   tools/core_exports.map pack.sh launcher/app.py launcher/index.js; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
               missing=1
@@ -698,7 +698,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import sys
-          sys.path.insert(0, ".")
+          sys.path.insert(0, "launcher")
           import modload
           lib = modload.open_module("fetch-x86.bin", name="fetch")
           for sym in ("cf_start", "cf_stop", "cf_host"):

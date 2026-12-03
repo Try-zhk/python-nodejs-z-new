@@ -24,7 +24,7 @@ import io
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+# rtcrypto sits next to this file: the launcher folder is self-contained and\n# ships without the rest of the repository.\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rtcrypto  # noqa: E402
 import zstandard as zstd  # noqa: E402
 
@@ -37,9 +37,14 @@ def master() -> bytes:
     """32-byte build key, from the environment or a file next to the loader."""
     raw = os.environ.get("MODULE_KEY_HEX", "").strip()
     if not raw:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "module-master.hex")
-        if os.path.isfile(path):
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = None
+        for candidate in (os.path.join(here, "module-master.hex"),
+                          os.path.join(os.getcwd(), "module-master.hex")):
+            if os.path.isfile(candidate):
+                path = candidate
+                break
+        if path is not None:
             with io.open(path, "r", encoding="ascii") as handle:
                 raw = handle.read().strip()
     if len(raw) != 64:
