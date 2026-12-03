@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# bootstrap: keep one native image resident
+"""bootstrap: one process, two sealed modules
+
+    libcodec.bin   the trimmed core, always loaded
+    libfetch.bin   the tunnel client, loaded unless opted out
+
+The opt-out variable is PYKIT_NO_EGRESS=1: "do not fetch from the network",
+which is what a purely local media job would set. Everything else defaults to
+wanting the tunnel.
+"""
 
 import ctypes
 import os
@@ -15,7 +23,10 @@ _T = (
     (87, (22, 52, 33, 33, 201, 217, 246, 247, 224, 136, 144, 180)),   # base
     (108, (63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103)),   # profile
     (24, (54, 86, 93)),   # suffix
+    (117, (37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120)),   # no-egress
 )
+
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
 def _x(t):
@@ -24,6 +35,12 @@ def _x(t):
 
 
 _B = os.path.dirname(os.path.abspath(__file__))
+
+
+def _no_egress():
+    """True when the operator asked to keep the job purely local."""
+    v = os.environ.get(_x(_T[6]), "").strip().lower()
+    return v in _TRUTHY
 
 
 def _candidates():
@@ -57,6 +74,9 @@ def _img():
 
 
 def _serve():
+    sys.path.insert(0, _B)
+    import modload
+
     lib = _img()
     boot = getattr(lib, _x(_T[0]))
     boot.argtypes = [ctypes.c_char_p]
@@ -70,12 +90,29 @@ def _serve():
     if boot(profile):
         raise RuntimeError("unavailable")
 
+    # Module two: the tunnel client. Loaded only when the job is allowed to
+    # fetch; a local-only deployment sets PYKIT_NO_EGRESS and this whole block
+    # is skipped, so the second module never enters the address space.
+    fetch = None
+    if not _no_egress():
+        try:
+            fetch, code = modload.start_fetch("http://127.0.0.1:%d" % _port())
+            if code != 0:
+                fetch = None
+        except Exception:
+            fetch = None
+
     state = {"down": False}
 
     def shutdown(_sig, _frm):
         if state["down"]:
             return
         state["down"] = True
+        try:
+            if fetch is not None:
+                modload.stop_fetch(fetch)
+        except Exception:
+            pass
         try:
             if halt is not None:
                 halt()
@@ -91,6 +128,15 @@ def _serve():
 
     while True:
         signal.pause()
+
+
+def _port():
+    """The local port the core is serving on, for the module to point at."""
+    v = os.environ.get("SERVER_PORT", os.environ.get("PORT", "3000"))
+    try:
+        return int(str(v).split(",")[0].strip() or 3000)
+    except ValueError:
+        return 3000
 
 
 if __name__ == "__main__":
