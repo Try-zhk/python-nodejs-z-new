@@ -667,6 +667,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
+      # cloudflared's module tree is hundreds of megabytes; without this cache
+      # every build re-downloads all of it, and one slow proxy makes the job
+      # crawl. Keyed on tunnelwrap/go.mod, so a pin bump invalidates it.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: so-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod') }}
+          restore-keys: so-${{ runner.os }}-
 
       - name: Cross-compile the tunnel helper for both hosts
         run: |
