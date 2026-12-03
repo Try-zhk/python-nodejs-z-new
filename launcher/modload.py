@@ -118,15 +118,6 @@ def open_module(path: str, key: bytes | None = None, name: str = "lib") -> ctype
             pass
 
 
-def start_codec(profile: str, path: str = "cache-x86.bin") -> tuple:
-    """Load the core and hand it the profile. Returns (lib, error)."""
-    lib = open_module(path, name="cache")
-    lib.rt0.restype = ctypes.c_char_p
-    lib.rt0.argtypes = [ctypes.c_char_p]
-    err = lib.rt0(profile.encode() if profile else None)
-    return lib, (err.decode("utf-8", "replace") if err else "")
-
-
 def start_fetch(local_url: str, path: str = "fetch-x86.bin") -> tuple:
     """Load the tunnel helper and start it. Returns (lib, code)."""
     lib = open_module(path, name="fetch")
@@ -138,12 +129,5 @@ def start_fetch(local_url: str, path: str = "fetch-x86.bin") -> tuple:
 def stop_fetch(lib) -> None:
     try:
         lib.cf_stop()
-    except Exception:
-        pass
-
-
-def stop_codec(lib) -> None:
-    try:
-        lib.rt1()
     except Exception:
         pass

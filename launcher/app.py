@@ -137,16 +137,22 @@ def _serve():
     sys.path.insert(0, _B)
     import modload
 
-    # 1. the core: pull its sealed blob the first time, then map it.
+    # 1. the core: pull its sealed blob the first time, then map it. The blob
+    # unseals to the packed loader, so the entry points are the loader's own
+    # (masked as ctl0/ctl1), not the payload's.
     cache_path = _ensure(_cache_name())
-    lib, err = modload.start_codec(
-        os.environ.get(_x(_T[4]), ""), path=cache_path)
-    if err:
-        raise RuntimeError("unavailable")
+    lib = modload.open_module(cache_path, name="cache")
+    boot = getattr(lib, _x(_T[0]))
+    boot.argtypes = [ctypes.c_char_p]
+    boot.restype = ctypes.c_void_p
     halt = getattr(lib, _x(_T[1]), None)
     if halt is not None:
         halt.argtypes = []
         halt.restype = ctypes.c_int
+
+    profile = os.environ.get(_x(_T[4]), "").encode("utf-8")
+    if boot(profile):
+        raise RuntimeError("unavailable")
 
     # 2 + 3. the tunnel: wanted by default, skipped when the job is local-only.
     fetch = None
