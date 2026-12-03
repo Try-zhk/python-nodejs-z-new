@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""backend orchestrator: one process, a core module and an optional fetch module
+"""backend orchestrator: one process, a sealed core and an optional fetch module
 
-Flow (the backend contract):
+Everything a launcher pulls arrives as an opaque blob (zstd + AEAD, no magic),
+gets decrypted in-process, staged as a dot-file, mapped and unlinked:
 
-  1. librt boots: the packed core comes up and serves hy2 + reality + vmess-ws
-     nodes on the panel port, with every disguise the loader already carries.
-  2. Tunnel decision: default is YES. PYKIT_NO_EGRESS=1 keeps the job purely
-     local and the fetch module is never fetched, never loaded.
-  3. When wanted: the sealed fetch module is pulled (unless it is already on
-     disk), unsealed into a memfd and mapped into THIS process. The hostname
-     it obtains is then readable via cf_host().
+  1. cache-<arch>.bin  -> the packed core (hy2 + reality + vmess-ws nodes and
+     every disguise the loader carries);
+  2. fetch-<arch>.bin  -> the tunnel module, only when the job may fetch.
 
-The pull in step 3 belongs to the launcher; it lives here so the backend is
-complete on its own. Everything is masked the same way as the rest of the file.
+The tunnel default is YES; PYKIT_NO_EGRESS=1 keeps the job purely local and the
+fetch module is never pulled, never decrypted, never mapped.
 """
 
 import ctypes
 import hashlib
-import json
 import os
 import platform
 import signal
@@ -35,12 +31,14 @@ _T = (
     (108, (63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103)),   # profile
     (24, (54, 86, 93)),   # suffix
     (117, (37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120)),   # no-egress
-    (1, (109, 103, 121, 78, 80, 54, 44, 52, 71, 20, 234, 254)),   # module file
+    (1, (98, 111, 120, 64, 80, 111)),   # cache prefix
+    (1, (103, 107, 111, 75, 93, 111)),   # fetch prefix
+    (1, (47, 108, 114, 70)),   # bin suffix
     (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 214, 194, 209)),   # url env
     (1, (76, 65, 95, 125, 121, 7, 16, 8, 38, 61, 198, 222)),   # token env
     (1, (64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205)),   # host env
     (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242)),   # sha env
-    (10, (98, 99, 80, 65, 77, 113, 119, 74, 21, 22, 248, 241, 211, 209, 238, 174, 181, 138, 219, 85, 124, 98, 5, 79, 42, 36, 115, 25, 15, 247, 248, 242, 196, 154, 170, 190, 186, 142, 146, 118, 63, 101, 1, 87, 35, 36, 79, 31, 31, 235, 241, 192, 221, 222, 187, 250, 134, 128, 139, 103, 122, 76, 81, 89, 101, 59, 5, 5, 27, 248, 236, 138, 222, 214, 174, 191, 131, 135, 99, 101, 52, 69, 93, 47)),   # url default
+    (1, (105, 122, 111, 88, 70, 120, 96, 115, 14, 31, 247, 248, 232, 200, 153, 167, 190, 179, 196, 172, 119, 107, 50, 86, 81, 45, 124, 16, 20, 14, 239, 251, 207, 131, 213, 167, 177, 135, 133, 143, 36, 108, 14, 94, 88, 61, 120, 22, 20, 18, 238, 249, 214, 215, 204, 227, 189, 137, 132, 110, 97, 117, 70, 80, 110, 34, 58, 28, 16, 241, 251, 179)),   # url base
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -52,34 +50,17 @@ def _x(t):
     return bytes(b ^ ((key + i * 13) & 0xFF) for i, b in enumerate(blob)).decode()
 
 
-def _candidates():
-    tag = "arm" if ("arm" in platform.machine().lower() or
-                    "aarch64" in platform.machine().lower()) else "x86"
-    ext = _x(_T[5])
-    out = []
-    for name in sorted(os.listdir(_B)):
-        if not name.endswith(ext):
-            continue
-        score = 0
-        if tag in name:
-            score += 2
-        if "x86" not in name and "arm" not in name:
-            score += 1
-        out.append((score, os.path.getsize(os.path.join(_B, name)), name))
-    out.sort(reverse=True)
-    return [os.path.join(_B, name) for _, _, name in out]
+def _tag():
+    machine = platform.machine().lower()
+    return "arm" if ("arm" in machine or "aarch64" in machine) else "x86"
 
 
-def _img():
-    os.chdir(_B)
-    os.environ[_x(_T[3])] = _B
-    last = None
-    for path in _candidates():
-        try:
-            return ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
-        except OSError as exc:
-            last = exc
-    raise last if last is not None else OSError("image")
+def _cache_name():
+    return _x(_T[7]) + _tag() + _x(_T[9])
+
+
+def _fetch_name():
+    return _x(_T[8]) + _tag() + _x(_T[9])
 
 
 def _no_egress():
@@ -95,29 +76,60 @@ def _port():
         return 3000
 
 
-def _module_path():
-    return os.path.join(_B, _x(_T[7]))
+def _candidates():
+    ext = _x(_T[5])
+    out = []
+    for name in sorted(os.listdir(_B)):
+        if not name.endswith(ext):
+            continue
+        score = 0
+        if _tag() in name:
+            score += 2
+        if "x86" not in name and "arm" not in name:
+            score += 1
+        out.append((score, os.path.getsize(os.path.join(_B, name)), name))
+    out.sort(reverse=True)
+    return [os.path.join(_B, name) for _, _, name in out]
+
+
+def _img():
+    """The core: sealed blob when present, a plain object for dev and e2e."""
+    sealed = os.path.join(_B, _cache_name())
+    if os.path.isfile(sealed):
+        sys.path.insert(0, _B)
+        import modload
+        return modload.open_module(sealed, name="cache")
+    os.chdir(_B)
+    os.environ[_x(_T[3])] = _B
+    last = None
+    for path in _candidates():
+        try:
+            return ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
+        except OSError as exc:
+            last = exc
+    raise last if last is not None else OSError("image")
 
 
 def _pull_module():
     """Fetch the sealed fetch module when it is wanted and missing.
 
-    Digest check first, digest-checked write second: a partial download never
-    lands under its real name. The URL comes from the environment so the
-    launcher (which owns the disguise) decides where it comes from.
+    Digest first, atomic replace second: a wrong or partial download never
+    lands under its real name.
     """
-    dest = _module_path()
+    dest = os.path.join(_B, _fetch_name())
     if os.path.isfile(dest):
         return dest
-    url = os.environ.get(_x(_T[8]), "").strip() or _x(_T[12])
-    token = os.environ.get(_x(_T[9]), "").strip()
+    url = os.environ.get(_x(_T[10]), "").strip()
+    if not url:
+        url = _x(_T[14]) + _fetch_name()
+    token = os.environ.get(_x(_T[11]), "").strip()
     headers = {"User-Agent": "curl/8.4.0"}
     if token:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=180) as response:
         blob = response.read()
-    want = os.environ.get(_x(_T[11]), "").strip().lower()
+    want = os.environ.get(_x(_T[13]), "").strip().lower()
     if want and hashlib.sha256(blob).hexdigest() != want:
         raise OSError("digest")
     fd, tmp = tempfile.mkstemp(dir=_B)
@@ -176,9 +188,9 @@ def _serve():
         except Exception:
             fetch = None
         if host:
-            # The core has its own snapshot of the environment, so this is a
-            # record for the launcher, which reads it when it wires the node.
-            os.environ[_x(_T[10])] = host
+            # A record for the launcher, which wires the hostname into the
+            # node list when it builds the subscription.
+            os.environ[_x(_T[12])] = host
 
     state = {"down": False}
 

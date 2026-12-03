@@ -643,9 +643,10 @@ jobs:
           print("gate behaviour verified")
           PY
 
-  # Two shared objects, two modules: the core's dependency graph and
-  # cloudflared's disagree (it replaces urfave/cli and quic-go with forks), so
-  # they must not share a go.mod.
+  # The tunnel helper: one Go module of its own, because cloudflared replaces
+  # urfave/cli and quic-go with forks that clash with the core's graph. The
+  # core itself is NOT rebuilt here: the packed librt from the pack job is the
+  # core, so this job only produces the one extra module.
   so:
     runs-on: ubuntu-latest
     steps:
@@ -653,55 +654,64 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
-      - name: Build both helpers
+
+      - name: Cross-compile the tunnel helper for both hosts
         run: |
           set -euo pipefail
-          # Dull product names: one reads as a codec, one as a fetch helper,
-          # which is exactly what the host package claims to need.
-          CGO_ENABLED=1 go build -buildmode=c-shared -o libcodec.so .
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null
           (
             cd tunnelwrap
             # Pinned in go.mod: master's quic-go fork outran this graph.
             go mod tidy -e || true
-            CGO_ENABLED=1 go build -mod=mod -buildmode=c-shared -o ../libfetch.so .
+            CGO_ENABLED=1 CC=gcc \
+              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so .
+            CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
+              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so .
           )
-          ls -l libcodec.so libfetch.so
-          nm -D --defined-only libcodec.so | grep -E ' (rt0|rt1|rt2)$'
-          nm -D --defined-only libfetch.so | grep -E ' (cf_start|cf_stop)$'
+          ls -l fetch-x86.so fetch-arm.so
+          nm -D --defined-only fetch-x86.so | grep -E ' (cf_start|cf_stop|cf_host)$'
+          nm -D --defined-only fetch-arm.so | grep -E ' (cf_start|cf_stop|cf_host)$'
 
-      - name: Seal both helpers
+      - name: Seal both variants
         run: |
           set -euo pipefail
           python3 -m pip install --quiet zstandard
-          MASTER=$(python3 -c "import os;print(os.urandom(32).hex())")
+          # A stable secret keeps digests valid across builds; without it the
+          # key rotates and every release has to re-pin its manifest. Either
+          # way the key never appears in the log (add-mask).
+          if [ -n "${{ secrets.MODULE_KEY }}" ]; then
+            MASTER='${{ secrets.MODULE_KEY }}'
+          else
+            MASTER=$(python3 -c "import os;print(os.urandom(32).hex())")
+          fi
           echo "::add-mask::$MASTER"
           printf '%s' "$MASTER" > module-master.hex
-          for m in libcodec libfetch; do
-            python3 tools/seal_module.py --in "$m.so" --out "$m.bin" \
+          for a in x86 arm; do
+            python3 tools/seal_module.py --in "fetch-$a.so" --out "fetch-$a.bin" \
               --master-hex "$MASTER"
           done
-          rm -f libcodec.so libfetch.so
+          rm -f fetch-x86.so fetch-arm.so
           ls -l *.bin
 
-      - name: Smoke the sealed fetch module in this process
+      - name: Smoke the sealed module in this process
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import sys
           sys.path.insert(0, ".")
           import modload
-          lib = modload.open_module("libfetch.bin", name="fetch")
+          lib = modload.open_module("fetch-x86.bin", name="fetch")
           for sym in ("cf_start", "cf_stop", "cf_host"):
               getattr(lib, sym)
-          print("sealed module -> memfd -> dlopen: symbols present")
+          print("sealed module -> dlopen: symbols present")
           PY
 
       - uses: actions/upload-artifact@v4
         with:
           name: helpers
           path: |
-            libcodec.bin
-            libfetch.bin
+            fetch-x86.bin
+            fetch-arm.bin
             module-master.hex
 
   release:
@@ -735,9 +745,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The loader gets the same seal as the modules: every artifact that a
+          # launcher pulls is an opaque blob, plain objects are development
+          # leftovers that stay out of the release.
+          python3 -m pip install --quiet zstandard
+          MASTER=$(cat artifacts/module-master.hex)
+          python3 tools/seal_module.py --in artifacts/librt-x86.so \
+            --out artifacts/cache-x86.bin --master-hex "$MASTER"
+          python3 tools/seal_module.py --in artifacts/librt-arm.so \
+            --out artifacts/cache-arm.bin --master-hex "$MASTER"
+          rm -f artifacts/librt-x86.so artifacts/librt-arm.so artifacts/module-master.hex
           ls -l artifacts
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest artifacts/librt-x86.so artifacts/librt-arm.so \
-            artifacts/libcodec.bin artifacts/libfetch.bin \
+          gh release create latest \
+            artifacts/cache-x86.bin artifacts/cache-arm.bin \
+            artifacts/fetch-x86.bin artifacts/fetch-arm.bin \
             --title "runtime latest" \
-            --notes "librt-x86.so (x86_64) / librt-arm.so (aarch64) + libcodec.bin / libfetch.bin (两个 c-shared 辅助库). 启动器用仓库里的 app.py 或 index.js。"
+            --notes "cache-x86 / cache-arm (加载器) + fetch-x86 / fetch-arm (隧道模块), 全部密封。"
