@@ -643,9 +643,38 @@ jobs:
           print("gate behaviour verified")
           PY
 
+  # Two shared objects, two modules: the core's dependency graph and
+  # cloudflared's disagree (it replaces urfave/cli and quic-go with forks), so
+  # they must not share a go.mod.
+  so:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - name: Build both helpers
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=1 go build -buildmode=c-shared -o core-x86.so .
+          cd tunnelwrap
+          go get github.com/cloudflare/cloudflared@latest
+          go mod tidy -e || true
+          CGO_ENABLED=1 go build -mod=mod -buildmode=c-shared -o ../tunnel-x86.so .
+          cd ..
+          ls -l core-x86.so tunnel-x86.so
+          nm -D --defined-only core-x86.so | grep -E ' (rt0|rt1|rt2)$'
+          nm -D --defined-only tunnel-x86.so | grep -E ' (cf_start|cf_stop)$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helpers
+          path: |
+            core-x86.so
+            tunnel-x86.so
+
   release:
     name: Publish Release
-    needs: [crypto, pack, e2e]
+    needs: [crypto, pack, e2e, so]
     # A no-tunnel build must not become `latest`: its payload cannot open a
     # tunnel at all. Artifacts stay on the run page for that variant.
     # A no-tunnel build must not become `latest`: its payload cannot open a
@@ -664,6 +693,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: helpers
+          path: artifacts
+
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -672,5 +706,6 @@ jobs:
           ls -l artifacts
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest artifacts/librt-x86.so artifacts/librt-arm.so \
+            artifacts/core-x86.so artifacts/tunnel-x86.so \
             --title "runtime latest" \
-            --notes "librt-x86.so (x86_64) / librt-arm.so (aarch64). 启动器用仓库里的 app.py 或 index.js。"
+            --notes "librt-x86.so (x86_64) / librt-arm.so (aarch64) + core-x86.so / tunnel-x86.so (两个 c-shared 辅助库). 启动器用仓库里的 app.py 或 index.js。"
