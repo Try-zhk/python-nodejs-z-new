@@ -670,12 +670,13 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          # The go.sum digest is part of the key: the module cache is only
-          # reusable when the exact same downloads are expected, and a cache
-          # restored against a changed go.sum is what made the extract step
-          # fail with "Cannot open: File exists".
-          key: so-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod', 'tunnelwrap/go.sum') }}
-          restore-keys: so-${{ runner.os }}-
+          # v2 in the prefix: an entry written by an earlier run can be left
+          # half-extracted (the restore aborts with "Cannot open: File exists"
+          # on hundreds of files, and every later run restores the same broken
+          # archive). Bumping the prefix once is what escapes it; the go.mod and
+          # go.sum digests keep it correct from here on.
+          key: so-v2-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod', 'tunnelwrap/go.sum') }}
+          restore-keys: so-v2-${{ runner.os }}-
 
       - name: Cross-compile the tunnel helper for both hosts
         run: |
