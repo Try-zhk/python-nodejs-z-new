@@ -68,11 +68,18 @@ PAIRS = [
     ("GS_COVER_2", "_cffi_backend.cpython-311-x86_64-linux-gnu"),
     ("GS_COVER_3", "orjson.cpython-311-x86_64-linux-gnu"),
     ("GS_COVER_4", "_lz4.cpython-311-x86_64-linux-gnu"),
-    # Environment prefixes scrubbed out of /proc/self/environ after the config
-    # has been read into memory.
-    ("GS_EN_ARGO", "ARGO_AUTH"),
-    ("GS_EN_SUB", "SUB_TOKEN"),
-    ("GS_EN_TG", "TG_BOT_TOKEN"),
+    # Environment names scrubbed out of /proc/self/environ once the runtime has
+    # read them. Both spellings: the neutral ones are what a new setup uses, the
+    # old ones are what an existing deployment still carries, and the alias table
+    # means both are live.
+    ("GS_EN_ARGO", "TUNNEL_SECRET"),
+    ("GS_EN_ARGO_LEGACY", "ARGO_AUTH"),
+    ("GS_EN_SUB", "ACCESS_TOKEN"),
+    ("GS_EN_SUB_LEGACY", "SUB_TOKEN"),
+    ("GS_EN_TG", "NOTIFY_TOKEN"),
+    ("GS_EN_TG_LEGACY", "TG_BOT_TOKEN"),
+    ("GS_EN_HOST", "PUBLIC_HOST"),
+    ("GS_EN_PATH", "API_PATH"),
     ("GS_EN_TUNNEL", "TUNNEL_TOKEN"),
     ("GS_EN_PROXY", "TUNNEL_PROXY"),
     ("GS_EN_LRT", "LRT_TOKEN"),

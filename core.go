@@ -906,27 +906,11 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 //
 // If ARGO_DOMAIN is empty, no tunnel is assumed: the subscription carries the
 // direct nodes only.
-
-// tunnelPresent reports whether a tunnel should be advertised.
 //
-// The launcher starts the module before boot() and publishes the hostname, so a
-// non-empty ARGO_DOMAIN is the signal. A named tunnel sets it from its own
-// configuration instead of from cf_host, and that is equally valid: the
-// hostname is what the client will answer on either way.
-func (s *runtimeState) tunnelPresent() bool {
-	if s.disableArgo {
-		return false
-	}
-	if strings.TrimSpace(s.argoDomain) != "" {
-		return true
-	}
-	// A named tunnel without ARGO_DOMAIN registers but has no hostname to
-	// advertise; keep it out of the node list rather than emitting a vmess
-	// entry pointing at nothing.
-	return false
-}
-
-
+// The decision itself lives in rt0, right after startEmbeddedEngine(): a named
+// tunnel is fixed, a bare hostname is quick, and neither means no vmess node.
+// A named tunnel without a hostname registers but has nothing to advertise, so
+// it reports tunnel_err=nodomain rather than looking healthy.
 
 // abortStart rolls back the bookkeeping done at the top of service_start, so a
 // failed start reports an error and can be retried instead of leaving the

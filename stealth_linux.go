@@ -60,12 +60,29 @@ import (
 	"unsafe"
 )
 
-// sensitivePrefixes are the config variables whose values must not survive in
-// the environment block once the runtime has copied them into memory.
+// sensitivePrefixes are the variables whose values must not survive in the
+// environment block once the runtime has copied them into memory.
+//
+// Both spellings, because both still work: an existing deployment is configured
+// with the old names, and the alias table means the runtime reads either. A
+// list that named only one set would scrub half of them and leave the rest --
+// which is exactly what happened when the rename landed and this list did not.
 var sensitivePrefixes = []string{
+	// Neutral names (what a new setup uses).
+	"TUNNEL_SECRET",
+	"ACCESS_TOKEN",
+	"NOTIFY_TOKEN",
+	"PUBLIC_HOST",
+	"API_PATH",
+
+	// The names these replaced.
 	"ARGO_AUTH",
-	"TG_BOT_TOKEN",
+	"ARGO_DOMAIN",
 	"SUB_TOKEN",
+	"SUB_PATH",
+	"TG_BOT_TOKEN",
+
+	// Never had a neutral name; still worth scrubbing.
 	"TUNNEL_TOKEN",
 	"TUNNEL_PROXY",
 }

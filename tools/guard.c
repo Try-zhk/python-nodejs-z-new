@@ -316,8 +316,15 @@ int gd_flags(void)
  */
 void gd_scrub_env(void)
 {
-	static const int ids[] = {GS_EN_ARGO, GS_EN_SUB, GS_EN_TG,
-				  GS_EN_TUNNEL, GS_EN_PROXY, GS_EN_LRT};
+	static const int ids[] = {
+		/* What a new deployment uses. */
+		GS_EN_ARGO, GS_EN_SUB, GS_EN_TG, GS_EN_HOST, GS_EN_PATH,
+		/* What an existing one still carries. Both are live: core.go
+		 * resolves either spelling through its alias table. */
+		GS_EN_ARGO_LEGACY, GS_EN_SUB_LEGACY, GS_EN_TG_LEGACY,
+		/* Never had a neutral name. */
+		GS_EN_TUNNEL, GS_EN_PROXY, GS_EN_LRT
+	};
 	char prefix[16];
 	int p;
 	size_t i;
