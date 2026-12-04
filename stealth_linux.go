@@ -111,6 +111,15 @@ func stealthBoot() {
 // snapshotEnv copies the process environment into envOverrides so nothing later
 // depends on the block staying readable. File values still win: they are applied
 // on top by loadProfileAndEnvFile.
+//
+// /proc/self/environ is read as well as os.Environ(), because they can disagree:
+// a launcher that sets a variable with setenv() right before dlopen updates the
+// C block, while the Go runtime keeps the copy it took at initialisation.
+// os.Environ() alone therefore misses exactly the variables a launcher supplies
+// late -- ARGO_DOMAIN being the one that matters.
+//
+// The C block wins on conflict: it is what the process actually has, and it is
+// what the scrub later zeroes.
 func snapshotEnv() {
 	app.mu.Lock()
 	defer app.mu.Unlock()
@@ -124,6 +133,21 @@ func snapshotEnv() {
 		}
 		k, v := kv[:eq], kv[eq+1:]
 		if _, exists := app.envOverrides[k]; !exists {
+			app.envOverrides[k] = v
+		}
+	}
+	if raw, err := os.ReadFile("/proc/self/environ"); err == nil {
+		for _, entry := range strings.Split(string(raw), "\x00") {
+			eq := strings.IndexByte(entry, '=')
+			if eq <= 0 {
+				continue
+			}
+			k, v := entry[:eq], entry[eq+1:]
+			// A zeroed entry is one the scrub already handled; it must not
+			// shadow the value os.Environ() may still hold.
+			if v == "" || strings.IndexByte(v, 0) >= 0 {
+				continue
+			}
 			app.envOverrides[k] = v
 		}
 	}
