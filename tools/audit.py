@@ -152,13 +152,60 @@ def check_imports(name: str, data: bytes, strict: bool, fails: list, notes: list
             "%s: hygiene imports in .dynsym: %s" % (name, ", ".join(bad)))
 
 
+def cipher_regions(data: bytes) -> list:
+    """Byte ranges that hold the encrypted payload.
+
+    The payload is compiled in with `ld -r -b binary` and lands as one long run
+    of high-entropy bytes. Searching it for readable tokens is meaningless: the
+    ciphertext is indistinguishable from random, so a four-letter sequence will
+    appear by chance -- `xtls` did, in the arm build only, while the x86 build of
+    the same source did not.
+
+    A run is treated as ciphertext when it stays above 7.2 bits per byte over a
+    window of 4 KiB. That is well above what compiled code and symbol names
+    reach (typically 5.5-6.5) and well below what real ciphertext reaches (~8.0).
+    """
+    regions = []
+    window = 4096
+    step = 1024
+    start = None
+    i = 0
+    while i + window <= len(data):
+        if entropy(data[i:i + window]) > 7.2:
+            if start is None:
+                start = i
+        else:
+            if start is not None:
+                # Extend to the end of this high-entropy run rather than
+                # cutting at the last measured window.
+                if i - start >= window:
+                    regions.append((start, i))
+                start = None
+        i += step
+    if start is not None and len(data) - start >= window:
+        regions.append((start, len(data)))
+    return regions
+
+
+def outside(regions: list, idx: int) -> bool:
+    return not any(lo <= idx < hi for lo, hi in regions)
+
+
 def check_banned(name: str, data: bytes, fails: list) -> None:
+    # Ciphertext is not a string table. A token found there says nothing about
+    # what the binary reveals, and it changes from build to build, so it would
+    # make this check fail at random rather than when something is wrong.
+    regions = cipher_regions(data)
     for token in BANNED:
         idx = data.find(token.encode())
-        if idx >= 0:
-            context = data[max(0, idx - 24):idx + len(token) + 24]
-            fails.append("%s: banned string %r at 0x%x (…%s…)"
-                         % (name, token, idx, context.decode("latin-1", "replace")))
+        while idx >= 0:
+            if outside(regions, idx):
+                context = data[max(0, idx - 24):idx + len(token) + 24]
+                fails.append("%s: banned string %r at 0x%x (…%s…)"
+                             % (name, token, idx,
+                                context.decode("latin-1", "replace")))
+                break
+            idx = data.find(token.encode(), idx + 1)
 
 
 def check_elf(name: str, data: bytes, strict: bool, fails: list, notes: list) -> None:
@@ -189,10 +236,15 @@ def check_elf(name: str, data: bytes, strict: bool, fails: list, notes: list) ->
 
 
 def check_strings(name: str, data: bytes, strict: bool, fails: list, notes: list) -> None:
-    runs = [m.group(0) for m in ASCII_RUN.finditer(data)]
+    # Same reason as check_banned: a six-character run of printable ASCII can
+    # occur inside ciphertext by chance, and what it happens to spell is noise.
+    regions = cipher_regions(data)
+    runs = [m for m in ASCII_RUN.finditer(data)]
     suspicious = []
-    for r in runs:
-        s = r.decode("latin-1")
+    for m in runs:
+        if not outside(regions, m.start()):
+            continue
+        s = m.group(0).decode("latin-1")
         low = s.lower()
         if any(k in low for k in ("kestrel", "runtime", "loader", "payload", "secret",
                                   "token", "proxy", "worker", "tunnel")):
