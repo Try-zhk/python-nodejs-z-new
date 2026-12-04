@@ -81,17 +81,29 @@
 
 上传**两个文件**就够了。产物由启动器自己拉。
 
+仓库里启动器都在 `launcher/`：
+
+```
+launcher/
+├── app.py              ← Python 启动器
+├── requirements.txt    ← 它的依赖
+├── index.js            ← Node.js 启动器
+└── package.json        ← 它的依赖
+```
+
+服务器上只要把对应那一对放到同一个目录：
+
 ```
 /home/container
-├── app.py              ← 启动器
-└── requirements.txt    ← 依赖
+├── app.py
+└── requirements.txt
 ```
 
 **Python**：
 
 ```bash
 mkdir -p lrt && cd lrt
-# 放入 launcher/app.py 和 requirements.txt
+# 从仓库 launcher/ 拿 app.py 和 requirements.txt
 pip install -r requirements.txt
 SERVER_PORT=8080 python3 app.py
 ```
@@ -105,10 +117,13 @@ SERVER_PORT=8080 python3 app.py
 
 ```bash
 mkdir -p lrt && cd lrt
-# 放入 launcher/index.js 和 package.json
+# 从仓库 launcher/ 拿 index.js 和 package.json
 npm install
 SERVER_PORT=8080 node index.js
 ```
+
+`package.json` 和 `index.js` 必须同级：`npm start` 按 `main` 字段找文件，
+放错层会报 `Cannot find module index.js`。
 
 `package.json` 声明 `koffi`（加载 C ABI）和 `fzstd`（解压）。
 
@@ -644,9 +659,11 @@ APP_BASE_DIR=/tmp/e2e SERVER_PORT=18310 python3 tools/e2e_tunnel.py librt-x86.so
 ├── core.go                     # Go 核心（编译为 librt-*.so，部署时无需上传）
 │                               #   含字节级 nginx 前端 + cgroup 配额自适应
 ├── registry.go                 # 最小 sing-box 注册表（只注册用到的协议）
-├── launcher/
+├── launcher/                   # 上传到服务器的就是这里的其中一对
 │   ├── app.py                  # Python 启动器：先起隧道模块，再起核心
-│   └── index.js                # Node.js 启动器
+│   ├── requirements.txt        # ↑ 的依赖（zstandard）
+│   ├── index.js                # Node.js 启动器
+│   └── package.json            # ↑ 的依赖（koffi、fzstd）
 ├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）
 │   └── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace
 ├── tools/
