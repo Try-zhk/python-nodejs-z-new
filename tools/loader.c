@@ -30,6 +30,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -506,9 +507,41 @@ done:
 
 /* --- in-memory image ---------------------------------------------------- */
 
+/*
+ * Where the plaintext core goes while it is being mapped.
+ *
+ * memfd_create() is the default: it leaves no path in the filesystem, and the
+ * file disappears when the last descriptor does. Its cost is the name that
+ * gd_name_thread() picks, which shows up as `memfd:<name>` in /proc/<pid>/maps.
+ *
+ * A tmpfs file that is unlinked immediately reads as `.k1a2b3 (deleted)`, which
+ * is what any program that writes a scratch file and removes it looks like --
+ * a decidedly more ordinary line. It is only usable when the directory is
+ * mounted without noexec, because dlopen() honours that flag at the filesystem
+ * level and /proc/self/fd does not bypass it.
+ *
+ * So: try the scratch file first, but only where it is known to be executable.
+ * A failed dlopen here means the service does not start at all, and losing the
+ * service to make one line in /proc less interesting is the wrong trade.
+ */
+static int dir_allows_exec(const char *dir)
+{
+	struct statvfs vfs;
+
+	if (statvfs(dir, &vfs) != 0) {
+		return 0;
+	}
+	/* ST_NOEXEC is the flag the kernel checks in open_exec(). */
+	if ((vfs.f_flag & ST_NOEXEC) != 0) {
+		return 0;
+	}
+	return 1;
+}
+
 static int open_image(char *path, size_t path_len, int *is_memfd)
 {
 	char name[48];
+	char dir[32];
 	int fd;
 	unsigned pick = (unsigned)(getpid() ^ (unsigned)time(NULL));
 
@@ -527,6 +560,27 @@ static int open_image(char *path, size_t path_len, int *is_memfd)
 		break;
 	}
 
+	/*
+	 * A scratch file under tmpfs, when that mount is executable. The name is
+	 * four hex digits: what mktemp(1) would have produced.
+	 */
+	gd_text(GS_SHM_DIR, dir, sizeof(dir));
+	if (access(dir, W_OK) == 0 && dir_allows_exec(dir)) {
+		unsigned nonce = pick ^ (unsigned)((pick >> 16) & 0xffff);
+		for (int attempt = 0; attempt < 8; attempt++) {
+			snprintf(path, path_len, "%s/.k%04x", dir,
+				 (nonce + (unsigned)attempt * 0x9e37u) & 0xffff);
+			fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+			if (fd >= 0) {
+				*is_memfd = 0;
+				return fd;
+			}
+			if (errno != EEXIST) {
+				break;
+			}
+		}
+	}
+
 	fd = (int)syscall(SYS_memfd_create, name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd >= 0) {
 		char base[32];
@@ -537,19 +591,14 @@ static int open_image(char *path, size_t path_len, int *is_memfd)
 	}
 
 	{
-		char base[32];
-		char dir[32];
-		gd_text(GS_SHM_DIR, dir, sizeof(dir));
-		if (access(dir, W_OK) != 0) {
-			gd_text(GS_TMP_DIR, dir, sizeof(dir));
-		}
-		gd_text(GS_MSG_RESOURCE, base, sizeof(base));
-		(void)base;
-		snprintf(path, path_len, "%s/.k%05x", dir, (unsigned)(getpid() & 0xffff));
+		char fallback[32];
+		gd_text(GS_TMP_DIR, fallback, sizeof(fallback));
+		snprintf(path, path_len, "%s/.k%05x", fallback,
+			 (unsigned)(getpid() & 0xffff));
 		fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
 		while (fd < 0 && errno == EEXIST) {
-			snprintf(path, path_len, "%s/.k%05x",
-				 dir, (unsigned)(getpid() & 0xffff) ^
+			snprintf(path, path_len, "%s/.k%05x", fallback,
+				 (unsigned)(getpid() & 0xffff) ^
 					  (unsigned)(time(NULL) & 0xffff));
 			fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
 		}
