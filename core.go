@@ -2474,8 +2474,6 @@ func rt2() *C.char {
 		"export_age":      subFileAge,
 		"edge_protocol":   app.argoProto,
 		"edge_configured": app.argoAuth != "",
-		"uplink_module":   tunnelModulePresent(),
-		"stealth_module":  stealthModulePresent(),
 
 		// Older spellings, kept for the tooling that already reads them.
 		"sub_path":         app.subPath,
