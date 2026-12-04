@@ -269,44 +269,20 @@ func (s *runtimeState) getEnv(key, def string) string {
 	if ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
 	}
-	// Last resort before the compiled defaults: read the block ourselves.
+	// Ask libc before falling through to the compiled defaults.
 	//
-	// A launcher can set a variable with setenv()/os.environ[...] just before
-	// dlopen(), and a Go c-shared library will not see it through os.Getenv or
-	// os.Environ -- the runtime took its own copy at initialisation. /proc is
-	// the only view that reflects the current block, which is exactly what the
-	// launcher wrote ARGO_DOMAIN into.
-	if v, ok := envFromProc(key); ok {
+	// A launcher that sets a variable just before dlopen updates the C environ
+	// block. The Go runtime keeps the copy it took at initialisation, so
+	// os.Getenv misses it -- and so does /proc/self/environ, which the kernel
+	// only fills at exec time and does not extend when a process calls setenv.
+	// getenv(3) is the one view that reflects a late write.
+	if v, ok := envFromLibc(key); ok {
 		return v
 	}
 	if v := strings.TrimSpace(buildDefaults[key]); v != "" {
 		return v
 	}
 	return def
-}
-
-// envFromProc reads one variable out of /proc/self/environ.
-//
-// The block is NUL-separated and can contain entries whose value was zeroed by
-// a scrub; those are skipped rather than returned as empty, so a real value
-// later in the block still wins.
-func envFromProc(key string) (string, bool) {
-	raw, err := os.ReadFile("/proc/self/environ")
-	if err != nil || len(raw) == 0 {
-		return "", false
-	}
-	prefix := key + "="
-	for _, entry := range strings.Split(string(raw), "\x00") {
-		if !strings.HasPrefix(entry, prefix) {
-			continue
-		}
-		val := strings.TrimSpace(entry[len(prefix):])
-		if val == "" || strings.IndexByte(val, 0) >= 0 {
-			continue
-		}
-		return val, true
-	}
-	return "", false
 }
 
 func (s *runtimeState) getInt(key string, def, minV, maxV int) int {

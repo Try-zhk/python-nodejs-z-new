@@ -112,14 +112,17 @@ func stealthBoot() {
 // depends on the block staying readable. File values still win: they are applied
 // on top by loadProfileAndEnvFile.
 //
-// /proc/self/environ is read as well as os.Environ(), because they can disagree:
-// a launcher that sets a variable with setenv() right before dlopen updates the
-// C block, while the Go runtime keeps the copy it took at initialisation.
-// os.Environ() alone therefore misses exactly the variables a launcher supplies
-// late -- ARGO_DOMAIN being the one that matters.
+// Three sources are merged, because they disagree and only one of them is right
+// for a given variable:
 //
-// The C block wins on conflict: it is what the process actually has, and it is
-// what the scrub later zeroes.
+//	os.Environ()      the Go runtime's copy, taken at initialisation
+//	/proc/self/environ what the kernel recorded at exec
+//	getenv(3)         the C environ array as it is *now*
+//
+// A launcher that sets a variable immediately before dlopen only shows up in the
+// third: the runtime already took its copy, and the kernel does not extend its
+// record when a process calls setenv. Later entries win, so the live block has
+// the final say.
 func snapshotEnv() {
 	app.mu.Lock()
 	defer app.mu.Unlock()
@@ -143,12 +146,24 @@ func snapshotEnv() {
 				continue
 			}
 			k, v := entry[:eq], entry[eq+1:]
-			// A zeroed entry is one the scrub already handled; it must not
-			// shadow the value os.Environ() may still hold.
 			if v == "" || strings.IndexByte(v, 0) >= 0 {
 				continue
 			}
 			app.envOverrides[k] = v
+		}
+	}
+	// Names the first two sources knew about get their value re-read through
+	// libc, so a late write or an in-place scrub is reflected rather than
+	// remembered.
+	for k := range app.envOverrides {
+		if v, ok := envFromLibc(k); ok {
+			app.envOverrides[k] = v
+			continue
+		}
+		// Present to libc but empty means the scrub zeroed it; drop the stale
+		// value instead of serving something the block no longer holds.
+		if _, present := envFromLibcPresent(k); present {
+			app.envOverrides[k] = ""
 		}
 	}
 }
