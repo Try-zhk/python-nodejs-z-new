@@ -14,10 +14,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
-	"golang.org/x/sys/unix"
 
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
@@ -127,12 +127,12 @@ func redirectStdioToPipe() func() {
 	}
 	var kept []saved
 	for _, fd := range []int{1, 2} {
-		dup, derr := unix.Dup(fd)
+		dup, derr := syscall.Dup(fd)
 		if derr != nil {
 			continue
 		}
-		if serr := unix.Dup2(writeFd, fd); serr != nil {
-			_ = unix.Close(dup)
+		if serr := syscall.Dup2(writeFd, fd); serr != nil {
+			_ = syscall.Close(dup)
 			continue
 		}
 		kept = append(kept, saved{fd: fd, dup: dup})
@@ -158,8 +158,8 @@ func redirectStdioToPipe() func() {
 
 	return func() {
 		for _, s := range kept {
-			_ = unix.Dup2(s.dup, s.fd)
-			_ = unix.Close(s.dup)
+			_ = syscall.Dup2(s.dup, s.fd)
+			_ = syscall.Close(s.dup)
 		}
 	}
 }

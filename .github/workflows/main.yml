@@ -670,7 +670,11 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: so-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod') }}
+          # The go.sum digest is part of the key: the module cache is only
+          # reusable when the exact same downloads are expected, and a cache
+          # restored against a changed go.sum is what made the extract step
+          # fail with "Cannot open: File exists".
+          key: so-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod', 'tunnelwrap/go.sum') }}
           restore-keys: so-${{ runner.os }}-
 
       - name: Cross-compile the tunnel helper for both hosts
@@ -679,7 +683,11 @@ jobs:
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null
           (
             cd tunnelwrap
-            # Pinned in go.mod: master's quic-go fork outran this graph.
+            # tunnelwrap/go.sum is generated here rather than committed: the
+            # dependency graph is pinned in go.mod and the checksums follow from
+            # it. -e keeps a tidy that cannot reach the network from failing the
+            # build; the compile below is what decides, and it reports a missing
+            # module by name.
             go mod tidy -e || true
             CGO_ENABLED=1 CC=gcc \
               go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so .
@@ -687,6 +695,7 @@ jobs:
               go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so .
           )
           ls -l fetch-x86.so fetch-arm.so
+          # The launcher binds these by name; a rename has to fail here.
           nm -D --defined-only fetch-x86.so | grep -E ' (cf_start|cf_stop|cf_host)$'
           nm -D --defined-only fetch-arm.so | grep -E ' (cf_start|cf_stop|cf_host)$'
 

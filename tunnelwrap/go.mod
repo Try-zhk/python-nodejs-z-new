@@ -8,14 +8,6 @@ go 1.27.4
 // cleanly here.
 require github.com/cloudflare/cloudflared v0.0.0-20261203134555-280873b8fed0
 
-// Dup and Dup2 for the stdio redirect.
-//
-// The standard syscall package carries both, but they have been documented as
-// frozen for years, and cloudflared already pulls x/sys in transitively -- so
-// declaring it here costs no new download and removes the question of whether a
-// future toolchain still ships the syscall wrappers.
-require golang.org/x/sys v0.47.0
-
 // cloudflared's own go.mod redirects two dependencies to forks. A replace only
 // applies in the main module, so a consumer that does not copy these lines
 // compiles against the wrong packages and fails with
