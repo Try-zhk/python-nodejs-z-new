@@ -498,12 +498,13 @@ jobs:
 
       - name: Telegram notify reaches the API (local capture)
         # A no-tunnel build never sends: the notify loop waits for a
-        # vmess node, which can only exist once a tunnel registers.
+        # vmess node, which can only exist once a hostname is published.
+        # The hostname is what the launcher hands over after cf_host(); the
+        # client itself is a separate module and is not started here.
         if: ${{ github.event_name == 'push' || inputs.enable_argo != false }}
         env:
           SERVER_PORT: "18140"
-          TUNNEL_BIN: ${{ github.workspace }}/work/stub_client
-          STUB_DUMP: ${{ github.workspace }}/work/stub-tg.txt
+          ARGO_DOMAIN: "selftest-quick.trycloudflare.com"
           TG_CHAT_ID: "1461525118"
           TG_BOT_TOKEN: "9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM"
           TG_API_BASE: "http://127.0.0.1:18145"
@@ -513,7 +514,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          cc -O2 -Wall -o work/stub_client tools/stub_client.c
           python3 - <<'PY'
           import ctypes, json, os, subprocess, sys, threading, time
           from http.server import BaseHTTPRequestHandler, HTTPServer

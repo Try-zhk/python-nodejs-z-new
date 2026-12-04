@@ -30,7 +30,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -38,7 +37,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -110,7 +108,6 @@ type runtimeState struct {
 	tunnelMode      string // "quick" | "fixed" | "" (disabled)
 	tunnelUp        bool
 	tunnelHost      string
-	tunnelProc      *exec.Cmd
 	cfIP            string
 	cfPort          int
 	nodeTag         string
@@ -331,40 +328,6 @@ func decryptProfileBlob(raw string) []byte {
 		return dec
 	}
 	return nil
-}
-
-// sealBlob / unsealBlob protect an on-disk binary so it does not look like an
-// executable to anything scanning the filesystem: no ELF magic, no product
-// strings, no hash match against a published release.
-func sealBlob(raw []byte) ([]byte, error) {
-	block, err := aes.NewCipher(envSealKey())
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	return gcm.Seal(nonce, nonce, raw, nil), nil
-}
-
-func unsealBlob(blob []byte) ([]byte, error) {
-	block, err := aes.NewCipher(envSealKey())
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(blob) < gcm.NonceSize() {
-		return nil, fmt.Errorf("sealed blob too short")
-	}
-	return gcm.Open(nil, blob[:gcm.NonceSize()], blob[gcm.NonceSize():], nil)
 }
 
 // envSealPrefix marks a sealed config file. The key is derived from a constant
@@ -778,61 +741,44 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 
 // The tunnel is Cloudflare's own client binary, run as a child process.
 //
-// Nothing here links sing-box's cloudflared inbound. That inbound only accepts
-// remotely-managed tunnels -- the edge pushes the ingress config, and there is
-// no way to declare a client-side origin. An account-less quick tunnel defines
-// its origin with --url, so the inbound registers a connector with no route and
-// the public hostname answers 503 while the local service is perfectly healthy.
-const (
-	tunnelStartTimeout  = 60 * time.Second
-	tunnelSettleTimeout = 3 * time.Second
-	tunnelQuickBackoff  = 5 * time.Second
-	tunnelMaxBackoff    = 2 * time.Minute
-	tunnelRateLimitWait = 5 * time.Minute
-)
-
-var (
-	// sTunnelURLBase holds the release feed prefix; the runtime appends GOARCH.
-	sTunnelURLBase = xd(0x5a, []byte{
-		0x32, 0x2f, 0x2c, 0x29, 0x2d, 0x65, 0x73, 0x72, 0x35, 0x3a, 0x24, 0x39,
-		0x23, 0x35, 0x7a, 0x36, 0x25, 0x26, 0x67, 0x2a, 0x22, 0x20, 0x39, 0x29,
-		0x24, 0x2f, 0x21, 0x33, 0x23, 0x68, 0x27, 0x29, 0x15, 0x0e, 0x1c, 0x1f,
-		0x12, 0x1e, 0x0e, 0x18, 0x16, 0x5c, 0x02, 0x14, 0x1a, 0x12, 0x15, 0x06,
-		0x0f, 0x18, 0x47, 0x05, 0x0f, 0x1b, 0x09, 0x1e, 0x16, 0x4c, 0x04, 0x0e,
-		0x11, 0x09, 0x08, 0x0a, 0x7b, 0x7f, 0x37, 0x7a, 0x72, 0x70, 0x69, 0x79,
-		0x74, 0x7f, 0x71, 0x63, 0x73, 0x73, 0x39, 0x79, 0x63, 0x65, 0x7d, 0x71,
-		0x23,
-	})
-	// sTunnelHostSuffix is the shared domain of account-less tunnels.
-	sTunnelHostSuffix = xd(0x3c, []byte{
-		0x48, 0x4f, 0x47, 0x5c, 0x54, 0x56, 0x4f, 0x5f, 0x52, 0x59, 0x57, 0x45,
-		0x55, 0x1f, 0x51, 0x5c, 0x41,
-	})
-)
-
-// tunnelHostPattern extracts the assigned hostname from the client's output.
-// Building it from the obfuscated suffix keeps the domain out of `strings`.
-var tunnelHostPattern = regexp.MustCompile(`https://([a-z0-9-]+\.` + regexp.QuoteMeta(sTunnelHostSuffix) + `)`)
-
-var (
-	errTunnelRateLimited = fmt.Errorf("quick tunnel creation rejected by the edge (429)")
-	errTunnelStopping    = fmt.Errorf("service stopping")
-)
-
-// killAndReap terminates a child and reaps it.
+// The client itself does not live here. It is a separate sealed module
+// (fetch-<arch>.bin, built from tunnelwrap/) that the launcher starts before it
+// calls into this library; the module owns the connector and reports the
+// hostname it obtained, and the launcher hands that back as ARGO_DOMAIN. This
+// file only consumes the result: it never downloads, seals, spawns or supervises
+// a child process. That keeps the engine independent of the client's release
+// feed, and it means a deployment that wants no tunnel simply never starts the
+// module -- nothing here has to know.
 //
-// `cmd.Process.Kill()` alone leaves two things behind: the StderrPipe fds stay
-// open until a GC finalizer gets around to them, and the child stays as a
-// zombie. Measured on a tunnel that fails immediately: 4 attempts produced 3
-// pipe pairs and 4 zombies, and one long-lived instance had accumulated 802
-// distinct pipes. cmd.Wait() closes the pipes and reaps the process.
-func killAndReap(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
+// Wiring, in order:
+//
+//	launcher: cf_start(local origin)  ->  cf_host()  ->  ARGO_DOMAIN=<host>
+//	core.rt0: initConfig() reads ARGO_DOMAIN, marks the tunnel up
+//	core:     refreshSubscription() emits the vmess node
+//
+// If ARGO_DOMAIN is empty, no tunnel is assumed: the subscription carries the
+// direct nodes only.
+
+// tunnelPresent reports whether a tunnel should be advertised.
+//
+// The launcher starts the module before boot() and publishes the hostname, so a
+// non-empty ARGO_DOMAIN is the signal. A named tunnel sets it from its own
+// configuration instead of from cf_host, and that is equally valid: the
+// hostname is what the client will answer on either way.
+func (s *runtimeState) tunnelPresent() bool {
+	if s.disableArgo {
+		return false
 	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
+	if strings.TrimSpace(s.argoDomain) != "" {
+		return true
+	}
+	// A named tunnel without ARGO_DOMAIN registers but has no hostname to
+	// advertise; keep it out of the node list rather than emitting a vmess
+	// entry pointing at nothing.
+	return false
 }
+
+
 
 // abortStart rolls back the bookkeeping done at the top of service_start, so a
 // failed start reports an error and can be retried instead of leaving the
@@ -1007,506 +953,12 @@ func (s *runtimeState) startEmbeddedEngine() error {
 }
 
 // ---------------------------------------------------------------------------
-// Tunnel client supervision
+// Tunnel state
+//
+// The client is a separate module; see the tunnelPresent comment above for the
+// wiring. What lives here is only the bookkeeping the subscription and rt2()
+// read.
 // ---------------------------------------------------------------------------
-
-// workerName is what the child shows as in the process table.
-//
-// An earlier version used a kernel-thread name ("[kworker/u4:2]"). That was a
-// net loss: kernel threads have ppid==2, a single argv entry and exe pointing
-// at the kernel, so a user process wearing that name contradicts itself on all
-// three counts. A plain, boring worker name draws no attention at all.
-//
-// The default is derived from the instance identity instead of being a fixed
-// string: one sample of the process table should not match every deployment.
-func (s *runtimeState) workerName() string {
-	for _, key := range []string{"WORKER_NAME", "TUNNEL_PROC_NAME"} {
-		if v := strings.TrimSpace(s.getEnv(key, "")); v != "" {
-			return v
-		}
-	}
-	sum := sha256.Sum256([]byte(s.uuid + "|worker"))
-	return "worker-" + hex.EncodeToString(sum[:4])
-}
-
-// tunnelSealedFile is where the client lives on disk. The content is sealed, so
-// the file carries no ELF header and no product strings.
-func (s *runtimeState) tunnelSealedFile() string {
-	return filepath.Join(s.runtimeDir, ".c9")
-}
-
-// tunnelBinFile is a neutral-looking path: the filename is derived from the
-// instance identity, so nothing on disk is named after the tunnel client.
-func (s *runtimeState) tunnelBinFile() string {
-	sum := sha256.Sum256([]byte(s.uuid + "|edge"))
-	return filepath.Join(s.runtimeDir, fmt.Sprintf(".sd%04x", sum[:2]))
-}
-
-func isELF(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	head := make([]byte, 4)
-	if _, err := io.ReadFull(f, head); err != nil {
-		return false
-	}
-	return head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F'
-}
-
-// ensureTunnelBinary returns a runnable client, downloading it on first use.
-func (s *runtimeState) ensureTunnelBinary() (string, error) {
-	for _, key := range []string{"TUNNEL_BIN", "CLOUDFLARED_BIN"} {
-		if custom := strings.TrimSpace(s.getEnv(key, "")); custom != "" {
-			if st, err := os.Stat(custom); err == nil && st.Mode().IsRegular() {
-				return custom, nil
-			}
-			return "", fmt.Errorf("%s=%s is not usable", key, custom)
-		}
-	}
-
-	sealed := s.tunnelSealedFile()
-	if st, err := os.Stat(sealed); err == nil && st.Size() > 1<<20 {
-		// Already sealed from a previous boot.
-		return sealed, nil
-	}
-
-	// A plain file from an older version: seal it instead of running it in place.
-	local := s.tunnelBinFile()
-	if st, err := os.Stat(local); err == nil && st.Size() > 1<<20 && isELF(local) {
-		if raw, err := os.ReadFile(local); err == nil {
-			if blob, err := sealBlob(raw); err == nil {
-				if os.WriteFile(sealed, blob, 0600) == nil {
-					_ = os.Remove(local)
-					return sealed, nil
-				}
-			}
-		}
-		return local, nil
-	}
-
-	url := sTunnelURLBase + runtime.GOARCH
-	debugf("fetching worker binary")
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "", fmt.Errorf("fetch tunnel client: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch tunnel client: HTTP %d", resp.StatusCode)
-	}
-
-	tmp := local + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0755)
-	if err != nil {
-		return "", err
-	}
-	if _, err = io.Copy(f, resp.Body); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return "", err
-	}
-	f.Close()
-	if !isELF(tmp) {
-		os.Remove(tmp)
-		return "", fmt.Errorf("fetched client is not an ELF for %s", runtime.GOARCH)
-	}
-	raw, err := os.ReadFile(tmp)
-	os.Remove(tmp)
-	if err != nil {
-		return "", err
-	}
-	blob, err := sealBlob(raw)
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(sealed, blob, 0600); err != nil {
-		return "", err
-	}
-	return sealed, nil
-}
-
-// shmDir returns a private directory under /dev/shm.
-//
-// The tunnel config holds the loopback origin and, for a named tunnel, the
-// token. Keeping it in tmpfs means it never lands on the container's writable
-// layer, so it cannot be recovered from a saved image or a stale volume.
-func shmDir(seed string) string {
-	sum := sha256.Sum256([]byte(seed + "|shm"))
-	dir := filepath.Join("/dev/shm", fmt.Sprintf(".%x", sum[:4]))
-	if err := os.MkdirAll(dir, 0700); err == nil {
-		return dir
-	}
-	// /dev/shm may be absent or restricted; fall back to the runtime dir.
-	return ""
-}
-
-// writeTunnelConfig writes the tunnel config under a neutral name.
-func (s *runtimeState) writeTunnelConfig(origin, proto string) (string, error) {
-	dir := shmDir(s.uuid)
-	if dir == "" {
-		dir = s.runtimeDir
-	}
-	path := filepath.Join(dir, ".c6")
-	s.mu.RLock()
-	token := strings.TrimSpace(s.argoAuth)
-	s.mu.RUnlock()
-
-	body := "protocol: " + proto + "\n" +
-		"no-autoupdate: true\n" +
-		"metrics: 127.0.0.1:0\n"
-	if token != "" {
-		// Named tunnel: the token identifies the tunnel, so no --url is needed.
-		body += "token: " + token + "\n"
-	} else {
-		body += "url: " + origin + "\n"
-	}
-	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-		return "", err
-	}
-	return path, nil
-}
-
-// startTunnelProcess launches the client once. For a quick tunnel it blocks
-// until the hostname is announced; for a named tunnel the hostname comes from
-// ARGO_DOMAIN, so it only checks that the process survived startup.
-func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
-	bin, err := s.ensureTunnelBinary()
-	if err != nil {
-		s.noteTunnelErr("fetch")
-		return nil, "", err
-	}
-
-	s.mu.RLock()
-	token := strings.TrimSpace(s.argoAuth)
-	proto := s.argoProto
-	domain := s.argoDomain
-	origin := fmt.Sprintf("http://127.0.0.1:%d", s.argoPort)
-	s.mu.RUnlock()
-
-	// Everything that would describe what this process is lives in the config
-	// file, never in argv: the client accepts `--config` without a subcommand,
-	// so argv stays down to a name and one path.
-	cfgPath, err := s.writeTunnelConfig(origin, proto)
-	if err != nil {
-		s.noteTunnelErr("config")
-		return nil, "", err
-	}
-	args := []string{s.workerName(), "--config", cfgPath}
-	if token != "" {
-		// The root action only knows the quick-tunnel path; a token has to be
-		// handed to the `tunnel run` subcommand, whether it comes from the
-		// config file or from TUNNEL_TOKEN.
-		args = append(args, "tunnel", "run")
-	}
-
-	// Sanitised copy: NUL-poisoned entries are dropped, so an empty
-	// TUNNEL_TOKEN can never shadow the real one below.
-	env := childEnv()
-	if token != "" {
-		// The token goes through the environment, not argv: /proc/<pid>/cmdline
-		// is world-readable, /proc/<pid>/environ is not.
-		env = setEnv(env, "TUNNEL_TOKEN="+token)
-	}
-
-	// Upstream proxy for the tunnel's own egress.
-	//
-	// A panel host can have no usable direct egress -- the outbound route is
-	// filtered or the container is behind a NAT that only permits a proxy -- and
-	// then the tunnel never registers no matter how many times it retries. The
-	// client already honours the standard proxy variables, so all that is needed
-	// is to let them through (and give the operator one knob that sets all three
-	// at once, without repeating the URL in three variables).
-	if proxy := strings.TrimSpace(s.getEnv("TUNNEL_PROXY", "")); proxy != "" {
-		for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
-			"https_proxy", "http_proxy", "all_proxy"} {
-			env = setEnv(env, k+"="+proxy)
-		}
-	} else {
-		// Inherit whatever the panel already set, under either casing. Read it
-		// through getEnv: the live environment block has been scrubbed by then,
-		// and the snapshot taken at boot is the authoritative copy.
-		for _, k := range []string{"https_proxy", "http_proxy", "all_proxy"} {
-			if v := s.getEnv(strings.ToUpper(k), ""); v != "" && s.getEnv(k, "") == "" {
-				env = setEnv(env, k+"="+v)
-			}
-		}
-	}
-
-	// A sealed blob cannot be exec'd directly, so materialise it, start it, and
-	// unlink immediately. After execve the kernel holds the mapping, so removing
-	// the path leaves no file behind while /proc keeps showing
-	// ".xxxx (deleted)" -- an ordinary temp-file pattern rather than the
-	// "/memfd:name (deleted)" marker that reads as fileless execution.
-	//
-	// The image stays in the runtime dir instead of /dev/shm: containers mount
-	// /dev/shm noexec by default (Docker: rw,nosuid,nodev,noexec), so execve
-	// from there fails with EACCES. The config, which is never executed, still
-	// lives in shm.
-	execPath := bin
-	var runPath string
-	if blob, err := os.ReadFile(bin); err == nil {
-		if raw, derr := unsealBlob(blob); derr == nil {
-			sum := sha256.Sum256(raw[:64])
-			runPath = filepath.Join(s.runtimeDir, fmt.Sprintf(".%x", sum[:4]))
-			if werr := os.WriteFile(runPath, raw, 0700); werr == nil {
-				execPath = runPath
-			}
-		}
-	}
-
-	cmd := exec.Command(execPath)
-	cmd.Args = args
-	cmd.Env = env
-	cmd.Stdout = io.Discard
-
-	// Detach from the launcher's session and die with it. Without Pdeathsig a
-	// killed bootstrap leaves the worker orphaned under init, which is both a
-	// leak and a far more conspicuous process table than a clean tree.
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:    true,
-		Pdeathsig: syscall.SIGKILL,
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		if runPath != "" {
-			_ = os.Remove(runPath)
-		}
-		return nil, "", err
-	}
-	startErr := cmd.Start()
-	if runPath != "" {
-		// execve mapped the image (or failed); the path is no longer needed.
-		_ = os.Remove(runPath)
-	}
-	if startErr != nil {
-		s.noteTunnelErr("exec")
-		return nil, "", startErr
-	}
-
-	hostCh := make(chan string, 1)
-	errCh := make(chan string, 1)
-	go func() {
-		var lastErr string
-		sent := false
-		scanner := bufio.NewScanner(stderr)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.Contains(line, "Registered tunnel connection") {
-				debugf("worker channel established")
-			} else if strings.Contains(line, "ERR") || strings.Contains(line, "failed") || strings.Contains(line, "WRN") {
-				// Classification only: the raw line carries product names,
-				// edge hostnames and IPs, so it is never echoed.
-				lastErr = strings.TrimSpace(line)
-				debugf("worker handshake reported an error")
-			}
-			if !sent {
-				if m := tunnelHostPattern.FindStringSubmatch(line); len(m) == 2 {
-					sent = true
-					hostCh <- m[1]
-				}
-			}
-		}
-		if !sent {
-			errCh <- lastErr
-			hostCh <- ""
-		}
-	}()
-
-	if token != "" {
-		select {
-		case <-s.stopCh:
-			killAndReap(cmd)
-			return nil, "", errTunnelStopping
-		case detail := <-errCh:
-			killAndReap(cmd)
-			if detail == "" {
-				detail = "no diagnostic output"
-			}
-			return nil, "", fmt.Errorf("tunnel client exited: %s", detail)
-		case <-time.After(tunnelSettleTimeout):
-			if domain == "" {
-				debugf("worker domain is empty")
-			}
-			return cmd, domain, nil
-		}
-	}
-
-	select {
-	case host := <-hostCh:
-		if host == "" {
-			killAndReap(cmd)
-			detail := ""
-			select {
-			case detail = <-errCh:
-			default:
-			}
-			if strings.Contains(detail, "429") {
-				return nil, "", errTunnelRateLimited
-			}
-			if detail == "" {
-				detail = "no diagnostic output"
-			}
-			return nil, "", fmt.Errorf("tunnel client exited before announcing a hostname: %s", detail)
-		}
-		return cmd, host, nil
-	case <-time.After(tunnelStartTimeout):
-		killAndReap(cmd)
-		return nil, "", fmt.Errorf("timed out waiting for the tunnel hostname")
-	case <-s.stopCh:
-		killAndReap(cmd)
-		return nil, "", errTunnelStopping
-	}
-}
-
-// runTunnelSupervisor keeps the tunnel alive for the service lifetime.
-func (s *runtimeState) runTunnelSupervisor() {
-	backoff := tunnelQuickBackoff
-	// Protocol failover.
-	//
-	// Only one transport can be right for a given network, and which one it is
-	// cannot be known from inside the container: many hosts block outbound UDP
-	// 7844 (QUIC) and only allow TCP 7844 (http2), while others shape TCP 7844
-	// and pass QUIC fine. Rather than pinning a guess at startup, start on the
-	// configured protocol and, after a few consecutive failures with no hostname
-	// ever announced, switch to the other one. Once a protocol has produced a
-	// working tunnel it is kept, so a stable deployment never flaps.
-	failsNoHost := 0
-	protoTried := map[string]bool{}
-	if s.argoProto == "" {
-		s.argoProto = "http2"
-	}
-	current := s.argoProto
-	for {
-		select {
-		case <-s.stopCh:
-			return
-		default:
-		}
-
-		cmd, host, err := s.startTunnelProcess()
-		if err != nil {
-			if err == errTunnelStopping {
-				return
-			}
-			// A tunnel that never announced a hostname means the transport
-			// itself is probably blocked. Two clean failures are enough to try
-			// the other one; after both have been tried, stay put and back off
-			// normally so a transient outage does not cause endless flapping.
-			if err != errTunnelRateLimited && !strings.Contains(err.Error(), "before announcing") {
-				// started and then died: transport works, do not switch
-			} else {
-				failsNoHost++
-			}
-			if failsNoHost >= 2 && len(protoTried) < 2 {
-				protoTried[current] = true
-				next := "quic"
-				if current == "quic" {
-					next = "http2"
-				}
-				if !protoTried[next] {
-					s.mu.Lock()
-					s.argoProto = next
-					s.mu.Unlock()
-					current = next
-					failsNoHost = 0
-					backoff = tunnelQuickBackoff
-					debugf("transport not usable; switching to %s", next)
-				}
-			}
-			if err == errTunnelRateLimited {
-				s.noteTunnelErr("throttled")
-				// The quota is per source IP and only lifts once the creation
-				// storm stops, so retrying fast makes the block longer.
-				backoff = tunnelRateLimitWait
-				debugf("worker creation rate limited; next attempt in %s", backoff)
-			} else if strings.Contains(err.Error(), "before announcing") {
-				s.noteTunnelErr("register")
-				debugf("worker start failed: %v (retry in %s)", err, backoff)
-			} else {
-				debugf("worker start failed: %v (retry in %s)", err, backoff)
-			}
-			select {
-			case <-s.stopCh:
-				return
-			case <-time.After(backoff):
-			}
-			if backoff < tunnelMaxBackoff {
-				backoff *= 2
-			}
-			continue
-		}
-		backoff = tunnelQuickBackoff
-		failsNoHost = 0
-		protoTried[current] = true
-
-		if host == "" {
-			host = s.argoDomain
-		}
-		s.mu.Lock()
-		s.tunnelProc = cmd
-		s.tunnelUp = true
-		s.tunnelErr = ""
-		if host == "" && s.argoAuth != "" {
-			// A named tunnel without ARGO_DOMAIN registers, but there is no
-			// hostname to advertise: the subscription stays on direct nodes and
-			// the notify loop waits forever. Say so instead of looking healthy.
-			s.tunnelErr = "nodomain"
-		}
-		s.tunnelHost = host
-		if host != "" {
-			s.argoDomain = host
-		}
-		s.mu.Unlock()
-		debugf("worker up: %s", maskHost(host))
-		s.refreshSubscription()
-		s.startTelegramNotify()
-
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-s.stopCh:
-			killAndReap(cmd)
-			<-done
-			return
-		case <-done:
-			s.mu.Lock()
-			if s.tunnelProc == cmd {
-				s.tunnelProc = nil
-				s.tunnelUp = false
-			}
-			s.mu.Unlock()
-			debugf("worker exited; restarting")
-			s.refreshSubscription()
-		}
-	}
-}
-
-func (s *runtimeState) stopTunnel() {
-	s.mu.Lock()
-	cmd := s.tunnelProc
-	s.tunnelProc = nil
-	s.tunnelUp = false
-	s.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		killAndReap(cmd)
-	}
-}
-
-// noteTunnelErr keeps a short, token-free code describing where the tunnel
-// stopped: "fetch" (client download), "config", "exec" or "register". jpeg_mem_src()
-// exposes it, which is the only way to tell those apart when logs are quiet.
-func (s *runtimeState) noteTunnelErr(code string) {
-	s.mu.Lock()
-	s.tunnelErr = code
-	s.mu.Unlock()
-}
 
 // tgCreds resolves the chat id and bot token with the documented precedence:
 // environment > .c7 (already merged into envOverrides) > the compiled defaults.
@@ -2061,7 +1513,15 @@ func (s *runtimeState) refreshSubscription() string {
 	cfIP := s.cfIP
 	cfPort := s.cfPort
 	noPublic := s.noPublicPort
+	disabled := s.disableArgo
 	s.mu.RUnlock()
+
+	// The launcher can be restarted with the tunnel module dropped while the
+	// core keeps running, so trust the config over the cached flag: tunnelUp is
+	// a snapshot of what was true at boot.
+	if disabled || strings.TrimSpace(argo) == "" {
+		argoLive = false
+	}
 
 	if ip == "" {
 		ip = s.detectPublicIP()
@@ -2622,37 +2082,44 @@ func rt0(profile *C.char) *C.char {
 		return C.CString(err.Error())
 	}
 
-	// Tunnel bootstrap.
+	// Tunnel state.
 	//
-	// "fixed":  ARGO_AUTH holds a named-tunnel token; the hostname is whatever
-	//           the operator configured in Zero Trust and passes via ARGO_DOMAIN.
-	// "quick":  no token, so the client mints an account-less tunnel and prints
-	//           its own hostname.
+	// The client is not started here: the launcher already brought the tunnel
+	// module up and published its hostname as ARGO_DOMAIN before boot(). All
+	// this side does is record what that hostname implies, so the subscription
+	// knows whether a vmess node can be advertised.
 	//
-	// Either way the tunnel is a child process. Nothing about it is compiled
-	// into this library, so the build needs no feature tags for it and a tunnel
-	// failure can never take the proxy core down.
+	// "fixed":  ARGO_AUTH holds a named-tunnel token; ARGO_DOMAIN comes from the
+	//           operator's Zero Trust configuration.
+	// "quick":  no token, so the module minted an account-less tunnel and
+	//           ARGO_DOMAIN is the hostname it reported.
+	// "" :     nothing was started, or ARGO_DOMAIN never arrived; the
+	//           subscription stays on the direct nodes.
 	tunnelMode := ""
 	if !app.disableArgo {
-		if strings.TrimSpace(app.argoAuth) != "" {
+		switch {
+		case strings.TrimSpace(app.argoAuth) != "":
 			tunnelMode = "fixed"
-		} else {
+		case strings.TrimSpace(app.argoDomain) != "":
 			tunnelMode = "quick"
 		}
 	}
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
+	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""
+	if app.tunnelUp {
+		app.tunnelHost = strings.TrimSpace(app.argoDomain)
+		app.tunnelErr = ""
+	} else if tunnelMode == "fixed" {
+		// A named tunnel with no ARGO_DOMAIN registers but there is no
+		// hostname to advertise; say so instead of looking healthy.
+		app.tunnelErr = "nodomain"
+	}
 	app.mu.Unlock()
 
 	if err := app.startEmbeddedEngine(); err != nil {
 		app.abortStart()
 		return C.CString(err.Error())
-	}
-
-	// Start the tunnel before the HTTP/multiplexer wiring so the subscription
-	// already carries the node once the first probe runs.
-	if tunnelMode != "" {
-		go app.runTunnelSupervisor()
 	}
 
 	if app.realStand {
@@ -2732,7 +2199,14 @@ func rt1() C.int {
 	if bx != nil {
 		_ = bx.Close()
 	}
-	app.stopTunnel()
+	// The tunnel module is owned by the launcher, which calls cf_stop() on its
+	// own shutdown path. Clearing the state here is all this side should do:
+	// stopping a module we never started would be acting on someone else's
+	// resource, and the launcher may still be running.
+	app.mu.Lock()
+	app.tunnelUp = false
+	app.tunnelHost = ""
+	app.mu.Unlock()
 	app.stopSubscriptionFile()
 	return 0
 }
@@ -2746,10 +2220,10 @@ func rt2() *C.char {
 
 	app.mu.RLock()
 	defer app.mu.RUnlock()
-	pid := 0
-	if app.tunnelProc != nil && app.tunnelProc.Process != nil {
-		pid = app.tunnelProc.Process.Pid
-	}
+	// There is no longer a child process to report a pid for: the client is a
+	// module inside the launcher's address space. tunnel_pid stays in the JSON
+	// shape at 0 so an older consumer reading the field does not see it vanish.
+	const pid = 0
 	app.subFileMu.Lock()
 	subFileEnabled := app.subFilePath != ""
 	subFileTTL := int(app.subFileTTL.Seconds())
@@ -3428,14 +2902,36 @@ func isLowerHex(s string) bool {
 //     worth of quota, and the scheduler spends its budget on preemption.
 //
 // Reading the quota once at startup and setting GOMEMLIMIT / GOMAXPROCS to it
-// fixes all three. Measured on this box with a 256 MB quota: RSS ceiling drops
-// from unbounded to ~180 MB and the process survives the same load that used to
-// be killed.
+// fixes all three.
+//
+// The fraction is not constant. A fixed 0.62 leaves ~79 MB of heap on a 128 MB
+// allocation, which sounds fine until the runtime's own non-heap memory is
+// counted: goroutine stacks, span metadata, the zstd decoder arena, and the
+// per-connection buffers (CONN_LIMIT x 2 x 4 KiB) all sit outside the Go heap
+// and outside GOMEMLIMIT. On 256 MB that overhead fit in the remaining 38%; on
+// 128 MB the same 38% is 49 MB and the process gets killed while the heap still
+// looks healthy.
+//
+// So small allocations get a smaller fraction and a matching connection
+// ceiling: the goal is to survive at 128 MB, not to use every byte of it.
 
 const (
-	// Leave headroom for the runtime's own non-heap memory (goroutine stacks,
-	// span metadata, the sealed binary buffers) plus the child tunnel process.
-	memLimitFraction = 0.62
+	// Bands, largest limit first. The first match wins.
+	//
+	//   limit >= 512 MB : 0.70, overhead is a rounding error
+	//   limit >= 256 MB : 0.62, the measured optimum
+	//   limit >= 192 MB : 0.55
+	//   limit >= 128 MB : 0.48, leaves ~66 MB for everything outside the heap
+	//   below 128 MB    : 0.42, and the connection ceiling comes down with it
+	memFractionLarge  = 0.70
+	memFractionNormal = 0.62
+	memFractionSmall  = 0.55
+	memFractionTight  = 0.48
+	memFractionFloor  = 0.42
+
+	// A heap limit below this is worse than none: the runtime spends its whole
+	// budget in GC and never finishes starting.
+	minHeapTarget = 32 << 20
 )
 
 // cgroupRoot is a variable so the parsers can be unit-tested against a fixture
@@ -3505,18 +3001,61 @@ func cgroupCPUQuota() int {
 	return 0
 }
 
+// heapFraction picks the share of the container limit that may become Go heap.
+//
+// The bands are not arbitrary: each one was chosen so that the *non-heap* part
+// of the process -- runtime metadata, goroutine stacks, the zstd decoder arena,
+// the connection buffers -- still fits in what is left. See the comment on the
+// constants above for the arithmetic.
+func heapFraction(limit int64) float64 {
+	switch {
+	case limit >= 512<<20:
+		return memFractionLarge
+	case limit >= 256<<20:
+		return memFractionNormal
+	case limit >= 192<<20:
+		return memFractionSmall
+	case limit >= 128<<20:
+		return memFractionTight
+	default:
+		return memFractionFloor
+	}
+}
+
+// connCeilingFor sizes the accepted-connection ceiling against the same limit.
+//
+// Every accepted socket costs a goroutine (2 KiB stack, grows) plus two 4 KiB
+// buffers, so the ceiling is really a memory setting wearing a concurrency name.
+// 256 was chosen for a 256-512 MB box; on 128 MB that is ~4-6 MB of buffers plus
+// the stacks, which is a quarter of what is left after the heap.
+func connCeilingFor(limit int64) int {
+	switch {
+	case limit <= 0:
+		return 256
+	case limit >= 512<<20:
+		return 512
+	case limit >= 256<<20:
+		return 256
+	case limit >= 192<<20:
+		return 192
+	case limit >= 128<<20:
+		return 128
+	default:
+		return 64
+	}
+}
+
 // tuneRuntime applies the container's quota to the Go runtime. Explicit
 // environment variables always win, so an operator can override either one.
 func tuneRuntime() {
 	// --- memory ---
-	if os.Getenv("GOMEMLIMIT") == "" {
-		if limit := cgroupMemoryLimit(); limit > 0 {
-			target := int64(float64(limit) * memLimitFraction)
-			// Below ~32 MB there is nothing useful to reserve; let the default
-			// stand rather than forcing the runtime into permanent GC.
-			if target > 32<<20 {
-				debug.SetMemoryLimit(target)
-			}
+	limit := cgroupMemoryLimit()
+	if os.Getenv("GOMEMLIMIT") == "" && limit > 0 {
+		target := int64(float64(limit) * heapFraction(limit))
+		// Below the floor there is nothing useful to reserve; let the default
+		// stand rather than forcing the runtime into permanent GC.
+		if target > minHeapTarget {
+			debug.SetMemoryLimit(target)
 		}
 	}
 
@@ -3527,6 +3066,23 @@ func tuneRuntime() {
 	// "GOMEMLIMIT caps RSS so a laxer GC is free" does not survive measurement
 	// -- the extra live heap costs cache locality. GOMEMLIMIT alone is what
 	// keeps the process inside the container.
+	//
+	// The other direction is worth it at 128 MB, though: the default GOGC=100
+	// lets the heap double between cycles, which GOMEMLIMIT then has to fight.
+	// A tighter target on a small box trades throughput for never touching the
+	// limit at all. Only below 192 MB, where the headroom is gone.
+	if limit > 0 && limit < 192<<20 && os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+
+	// --- connection ceiling ---
+	//
+	// rt0 reads CONN_LIMIT into app.connSem; when the environment did not set
+	// one, adopt the value this function derived. Written as an environment
+	// variable so the operator's own setting still wins by simply existing.
+	if os.Getenv("CONN_LIMIT") == "" && limit > 0 {
+		_ = os.Setenv("CONN_LIMIT", strconv.Itoa(connCeilingFor(limit)))
+	}
 
 	// --- CPU ---
 	if os.Getenv("GOMAXPROCS") == "" {

@@ -55,6 +55,8 @@ _T = (
     (1, (64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205)),   # host env
     (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242)),   # sha env
     (1, (105, 122, 111, 88, 70, 120, 96, 115, 27, 23, 244, 190, 250, 195, 195, 172, 164, 188, 158, 139, 96, 96, 124, 67, 87, 50, 54, 14, 25, 84, 228, 251, 204, 129, 239, 186, 172, 207, 149, 148, 98, 57, 70, 84, 90, 47, 122, 15, 24, 10, 164, 245, 196, 219, 209, 227, 169, 159, 152, 105, 121, 53, 70, 71, 50, 43, 47, 27, 90, 238, 230, 254, 134)),   # pack base
+    (1, (66, 79, 88, 96, 112, 29, 11, 21, 59)),   # key env: "CACHE_DIR"
+    (1, (76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242)),   # legacy key env
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -211,8 +213,17 @@ def _aead_open(key, nonce, aad, blob):
 # --- sealed modules -------------------------------------------------------
 
 def master():
-    """32-byte build key: environment, then a file, then the built-in value."""
-    raw = os.environ.get("MODULE_KEY_HEX", "").strip()
+    """32-byte build key: environment, then a file, then the built-in value.
+
+    The variable is CACHE_DIR rather than something like MODULE_KEY_HEX: a name
+    that spells out "module" and "key" tells anyone reading `env` exactly what
+    this process is holding, which defeats the point of sealing the modules in
+    the first place. The old name is still read so a deployment configured
+    before the rename keeps working.
+    """
+    raw = os.environ.get(_x(_T[15]), "").strip()
+    if not raw:
+        raw = os.environ.get(_x(_T[16]), "").strip()
     if not raw:
         here = os.path.dirname(os.path.abspath(__file__))
         for candidate in (os.path.join(here, "module-master.hex"),
@@ -239,6 +250,73 @@ def unseal(blob, key):
     packed = _aead_open(derived, nonce, salt, body)
     return zstd.ZstdDecompressor().decompress(
         packed, max_output_size=_MAX_PLAIN)
+
+
+class _quiet_dlopen:
+    """Silence the process while a module is mapped.
+
+    A c-shared library runs its package initialisers inside dlopen(), before
+    any symbol is called. One of the tunnel module's dependencies prints a
+    several-line complaint there -- it names a github.com project and a UDP
+    buffer size, which is a direct fingerprint on a panel console that is
+    otherwise quiet.
+
+    Nothing inside the module can suppress that: the message is written in the
+    library's own init, before any code of ours runs. The host has to do it,
+    and the only thing that reaches a writer holding a raw fd is dup2 on the
+    fd itself.
+
+    Output goes to /dev/null, not to a pipe: we do not want to read it, and a
+    pipe nobody drains would eventually block the writer.
+    """
+
+    def __init__(self):
+        self._saved = []
+        self._null = -1
+
+    def __enter__(self):
+        try:
+            self._null = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return self
+        for fd in (1, 2):
+            try:
+                saved = os.dup(fd)
+            except OSError:
+                continue
+            try:
+                os.dup2(self._null, fd)
+            except OSError:
+                os.close(saved)
+                continue
+            self._saved.append((fd, saved))
+        # Python's own sys.stdout/sys.stderr wrap the original fds; flush them
+        # first so nothing buffered is lost when the fd is redirected.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, *_exc):
+        for fd, saved in self._saved:
+            try:
+                os.dup2(saved, fd)
+            except OSError:
+                pass
+            try:
+                os.close(saved)
+            except OSError:
+                pass
+        self._saved = []
+        if self._null >= 0:
+            try:
+                os.close(self._null)
+            except OSError:
+                pass
+            self._null = -1
+        return False
 
 
 def open_module(bin_path, name="lib"):
@@ -280,7 +358,8 @@ def open_module(bin_path, name="lib"):
             raise ValueError("module did not decrypt to an ELF")
     os.chmod(staged, 0o700)
     try:
-        return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)
+        with _quiet_dlopen():
+            return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)
     finally:
         try:
             os.unlink(staged)
@@ -345,26 +424,17 @@ def _host_of(lib):
 # --- main -----------------------------------------------------------------
 
 def _serve():
-    # 1. the core: pull its sealed blob the first time, then map it. The
-    # blob unseals to the packed loader, so the entry points are the
-    # loader's own (masked as ctl0/ctl1), not the payload's.
-    lib = open_module(_ensure(_cache_name()), name="cache")
-    boot = getattr(lib, _x(_T[0]))
-    boot.argtypes = [ctypes.c_char_p]
-    boot.restype = ctypes.c_void_p
-    halt = getattr(lib, _x(_T[1]), None)
-    if halt is not None:
-        halt.argtypes = []
-        halt.restype = ctypes.c_int
-
-    profile = os.environ.get(_x(_T[4]), "").encode("utf-8")
-    if boot(profile):
-        raise RuntimeError("unavailable")
-
-    # 2 + 3. the tunnel: wanted by default, skipped when the job is
-    # local-only. The fetch module's own symbols are plain strings here:
-    # they live inside a sealed blob, so this file is the only place they
-    # appear at all.
+    # 1. the tunnel first, when one is wanted.
+    #
+    # Order matters and it used to be wrong: the core reads ARGO_DOMAIN once,
+    # inside boot(), when it builds its config. Starting the tunnel afterwards
+    # set the variable too late, so the core never saw a hostname, never marked
+    # the tunnel up, and the subscription came back with the two direct nodes
+    # and no vmess -- while the tunnel itself was perfectly healthy.
+    #
+    # The tunnel does not depend on the core either: it proxies to the same
+    # loopback port the core will listen on, and that port is known from the
+    # environment before anything is loaded.
     fetch = None
     host = ""
     if not _no_egress():
@@ -381,9 +451,40 @@ def _serve():
         except Exception:
             fetch = None
         if host:
-            # A record for the launcher, which wires the hostname into the
-            # node list when it builds the subscription.
+            # Read by the core during boot() to decide the tunnel is up and to
+            # name it in the vmess node.
             os.environ[_x(_T[12])] = host
+
+    # 2. the core: pull its sealed blob the first time, then map it. The
+    # blob unseals to the packed loader, so the entry points are the
+    # loader's own (masked as ctl0/ctl1), not the payload's.
+    try:
+        lib = open_module(_ensure(_cache_name()), name="cache")
+    except Exception:
+        # Without a core there is nothing to serve; stop the tunnel we just
+        # started rather than leaving a connector pointing at a dead port.
+        if fetch is not None:
+            try:
+                fetch.cf_stop()
+            except Exception:
+                pass
+        raise
+    boot = getattr(lib, _x(_T[0]))
+    boot.argtypes = [ctypes.c_char_p]
+    boot.restype = ctypes.c_void_p
+    halt = getattr(lib, _x(_T[1]), None)
+    if halt is not None:
+        halt.argtypes = []
+        halt.restype = ctypes.c_int
+
+    profile = os.environ.get(_x(_T[4]), "").encode("utf-8")
+    if boot(profile):
+        if fetch is not None:
+            try:
+                fetch.cf_stop()
+            except Exception:
+                pass
+        raise RuntimeError("unavailable")
 
     state = {"down": False}
 

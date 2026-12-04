@@ -3,10 +3,15 @@
 
 Loaded through ctypes, exactly like the Python launcher:
 
-  * start the service with a stub tunnel client and wait for `tunnel_up`;
-  * fetch the subscription and assert the vmess node uses the stub hostname;
+  * start the service with a tunnel hostname already in the environment and
+    assert diag reports the tunnel up on it;
+  * fetch the subscription and assert the vmess node carries that hostname;
   * verify the frontend still answers with the nginx-shaped headers;
-  * stop the service and assert the tunnel child is reaped.
+  * stop the service and assert no child process was ever spawned.
+
+The tunnel client is a separate module that the launcher starts. The core never
+runs it: it only reads the hostname the launcher publishes as ARGO_DOMAIN, which
+is why this test hands over a hostname instead of starting anything.
 
 With --disable-argo the same flow runs without a tunnel and the subscription
 must not contain a vmess node.
@@ -25,7 +30,9 @@ import sys
 import time
 import urllib.request
 
-STUB_HOST = "selftest-quick.trycloudflare.com"
+# The shape of a quick-tunnel hostname. Used as the default the launcher would
+# have supplied; nothing in this file talks to the edge.
+DEFAULT_TUNNEL_HOST = "selftest-quick.trycloudflare.com"
 
 
 def region_from_tag(raw):
@@ -107,8 +114,14 @@ def http_get(port, path, timeout=10):
 
 
 def stub_pids(path):
-    """PIDs whose executable is `path` (the stub can be restarted, so a single
-    captured pid is not a stable identity)."""
+    """PIDs whose executable is `path`.
+
+    Kept for the no-child assertions: after this change nothing should ever
+    match, and a test that asserts emptiness is only meaningful if the lookup
+    still works.
+    """
+    if not path:
+        return []
     want = os.path.realpath(path)
     found = []
     for entry in os.listdir("/proc"):
@@ -123,12 +136,24 @@ def stub_pids(path):
     return sorted(found)
 
 
+def mask_host(host):
+    """Mirror of maskHost() in core.go, so the diag assertion is exact."""
+    host = (host or "").strip()
+    if not host:
+        return "-"
+    idx = host.find(".")
+    return host[:4] + "..." if idx >= 4 else "***"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--work", required=True)
-    ap.add_argument("--stub")
+    # The hostname a tunnel would have reported. The client is a separate
+    # module now, so this test does not start one: it hands the core the same
+    # value the launcher would, which is the whole contract between them.
+    ap.add_argument("--tunnel-host", default=DEFAULT_TUNNEL_HOST)
     ap.add_argument("--disable-argo", action="store_true")
     args = ap.parse_args()
 
@@ -148,8 +173,10 @@ def main():
     os.environ.pop("SUB_TOKEN", None)
     os.environ.pop("ARGO_AUTH", None)
     os.environ.pop("ARGO_DOMAIN", None)
-    if args.stub:
-        os.environ["TUNNEL_BIN"] = os.path.abspath(args.stub)
+    if args.tunnel_host:
+        # Exactly what the launcher publishes after cf_host(): the core reads
+        # this during boot() and treats the tunnel as up.
+        os.environ["ARGO_DOMAIN"] = args.tunnel_host
     if args.disable_argo:
         os.environ["DISABLE_ARGO"] = "true"
     else:
@@ -170,17 +197,18 @@ def main():
         assert_memfd_mapping()
 
         if not args.disable_argo:
-            if args.stub:
-                wait_for("stub tunnel process",
-                         lambda: stub_pids(args.stub), 30)
-            else:
-                wait_for("tunnel_up", lambda: diag(lib).get("tunnel_up"), 30)
-            info = diag(lib)
-            if not info.get("tunnel_pid"):
-                raise SystemExit("tunnel is up but tunnel_pid is missing")
-            print("selftest: tunnel_up pid=%r stub pids=%r"
-                  % (info.get("tunnel_pid"),
-                     stub_pids(args.stub) if args.stub else []))
+            # No child process to wait for: tunnel_up is a pure function of
+            # ARGO_DOMAIN, which the environment already carried at dlopen.
+            info = wait_for("tunnel_up", lambda: (lambda d: d if d.get("tunnel_up") else None)(diag(lib)), 30)
+            if info.get("tunnel_mode") != "quick":
+                raise SystemExit("tunnel_mode is %r, expected quick"
+                                 % info.get("tunnel_mode"))
+            if info.get("tunnel_host") != mask_host(args.tunnel_host):
+                raise SystemExit("tunnel_host is %r, expected %r"
+                                 % (info.get("tunnel_host"),
+                                    mask_host(args.tunnel_host)))
+            print("selftest: tunnel_up mode=%r host=%r"
+                  % (info.get("tunnel_mode"), info.get("tunnel_host")))
 
         def subscription():
             status, _headers, body = http_get(args.port, "/selftest")
@@ -203,9 +231,9 @@ def main():
         else:
             vmess_b64 = decoded.split("vmess://", 1)[1].splitlines()[0].strip()
             node = json.loads(base64.b64decode(vmess_b64))
-            if node.get("host") != STUB_HOST:
+            if node.get("host") != args.tunnel_host:
                 raise SystemExit("vmess host is %r, expected %r"
-                                 % (node.get("host"), STUB_HOST))
+                                 % (node.get("host"), args.tunnel_host))
 
         as_tag = os.environ.get("AS_TAG", "").strip()
         region = region_from_tag(as_tag)
@@ -275,19 +303,28 @@ def main():
     if diag(lib).get("running") is not False:
         raise SystemExit("service still running after jpeg_destroy_decompress")
 
-    if args.stub:
-        deadline = time.time() + 10
-        remaining = stub_pids(args.stub)
-        while time.time() < deadline and remaining:
-            time.sleep(0.1)
-            remaining = stub_pids(args.stub)
-        if remaining:
-            raise SystemExit("stub tunnel children survived jpeg_destroy_decompress: %r"
-                             % remaining)
+    # No child process has ever existed: the client is a module in the
+    # launcher's address space, started and stopped there. Assert the core
+    # really spawned nothing by checking for an exec'd image in this process's
+    # own children -- /proc walk, because ps is not always present in the
+    # matrix runners and the answer has to come from the kernel.
+    kids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % entry, "r") as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if len(fields) > 1 and fields[1] == str(os.getpid()):
+            kids.append(int(entry))
+    if kids:
+        raise SystemExit("core left child processes behind: %r" % kids)
 
     print("OK: %s (port %d, %s)"
           % (os.path.basename(lib_path), args.port,
-             "tunnel disabled" if args.disable_argo else "stub tunnel"))
+             "tunnel disabled" if args.disable_argo else "tunnel from ARGO_DOMAIN"))
 
 
 if __name__ == "__main__":

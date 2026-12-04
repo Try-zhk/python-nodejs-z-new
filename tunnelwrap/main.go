@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
@@ -68,14 +69,22 @@ func start(localURL string) int {
 	info := cliutil.GetBuildInfo("embedded", "embedded")
 	quit = make(chan struct{})
 
-	// Capture the client's output before its logger picks a writer: the
-	// hostname is in there, and the host process should not have to scrape a
-	// console to get it.
-	pipeR, pipeW, err := os.Pipe()
-	if err == nil {
-		os.Stdout = pipeW
-		os.Stderr = pipeW
-		go drain(pipeR)
+	// Capture the client's output before its logger picks a writer.
+	//
+	// Reassigning os.Stdout/os.Stderr is not enough, and that is the bug this
+	// replaces: those are *variables in the os package*, not the file
+	// descriptors. quic-go's buffer-size warning writes to fd 2 with a plain
+	// write(2, ...) from library code that never held os.Stderr -- so it sailed
+	// straight past the pipe and onto the panel console, naming a github.com
+	// project and a UDP buffer size.
+	//
+	// syscall.Dup2 changes the descriptor itself, which is the only thing that
+	// reaches a writer holding a raw fd number. The old descriptors are kept so
+	// a failed start can put them back.
+	restore := redirectStdioToPipe()
+	pipeR := g_pipeR
+	if restore != nil {
+		g_restoreStdio = restore
 	}
 
 	app := &cli.App{Name: "cf", HideHelp: true}
@@ -88,6 +97,57 @@ func start(localURL string) int {
 
 	running = true
 	return 0
+}
+
+var (
+	g_pipeR       *os.File
+	g_restoreStdio func()
+)
+
+// redirectStdioToPipe points fd 1 and fd 2 at a pipe we read from, and returns
+// a function that puts the original descriptors back.
+//
+// The reader is drained forever by drain(): a pipe nobody reads fills after
+// 64 KiB and then blocks the writer, which would freeze the client rather than
+// merely log to it.
+func redirectStdioToPipe() func() {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	g_pipeR = r
+	go drain(r)
+
+	type saved struct {
+		fd  int
+		dup int
+	}
+	var kept []saved
+	for _, fd := range []int{1, 2} {
+		dup, derr := syscall.Dup(fd)
+		if derr != nil {
+			continue
+		}
+		if serr := syscall.Dup2(int(w.Fd()), fd); serr != nil {
+			syscall.Close(dup)
+			continue
+		}
+		kept = append(kept, saved{fd: fd, dup: dup})
+	}
+	// The pipe's write end is duplicated onto 1 and 2; our own handle is no
+	// longer needed, and keeping it open would stop drain() from ever seeing
+	// EOF if the client closes both.
+	_ = w.Close()
+
+	if len(kept) == 0 {
+		return nil
+	}
+	return func() {
+		for _, s := range kept {
+			_ = syscall.Dup2(s.dup, s.fd)
+			_ = syscall.Close(s.dup)
+		}
+	}
 }
 
 // drain reads the captured output forever, recording the quick-tunnel host
@@ -126,6 +186,21 @@ func cf_stop() C.int {
 	close(quit)
 	quit = nil
 	running = false
+
+	// Put the host's own descriptors back.
+	//
+	// The host redirected fd 1/2 around dlopen() and restored them afterwards,
+	// but this module replaced them again in start() and that replacement must
+	// not outlive the client: everything the host prints after cf_stop would
+	// otherwise land in a pipe nobody is reading any more.
+	if g_restoreStdio != nil {
+		g_restoreStdio()
+		g_restoreStdio = nil
+	}
+	if g_pipeR != nil {
+		_ = g_pipeR.Close()
+		g_pipeR = nil
+	}
 	return 0
 }
 

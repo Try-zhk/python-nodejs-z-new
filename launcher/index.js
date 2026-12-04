@@ -13,6 +13,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const koffi = require('koffi');
 const fzstd = require('fzstd');
@@ -36,6 +37,8 @@ const _T = [
     [1, [98, 104, 68, 91, 65, 35, 61, 40]],  // cf_start
     [1, [98, 104, 68, 91, 65, 45, 63]],   // cf_stop
     [1, [98, 104, 68, 64, 90, 49, 59]],   // cf_host
+    [1, [66, 79, 88, 96, 112, 29, 11, 21, 59]],   // key env: "CACHE_DIR"
+    [1, [76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242]],   // legacy key env
 ];
 
 function _x(i) {
@@ -65,7 +68,11 @@ function _unmask(blob, key) {
 }
 
 function masterHex() {
-    const env = (process.env.MODULE_KEY_HEX || '').trim();
+    // CACHE_DIR, not a name that spells out "module key": the environment of a
+    // running process is readable by anything that can read /proc, and a
+    // self-describing variable there undoes the sealing. The old name is still
+    // honoured so a deployment configured before the rename keeps working.
+    const env = (process.env[_x(16)] || process.env[_x(17)] || '').trim();
     return env || (_unmask(_KEY_A, 1) + _unmask(_KEY_B, 1));
 }
 
@@ -188,6 +195,54 @@ function unseal(blob, masterHexValue) {
     return plain;
 }
 
+// Silence fd 1/2 while a module is being mapped.
+//
+// A c-shared library runs its package initialisers inside dlopen(), before any
+// symbol is called, and one of the tunnel module's dependencies prints a
+// multi-line complaint there -- it names a github.com project and a UDP buffer
+// size, which is a direct fingerprint on a console that is otherwise quiet.
+//
+// Nothing inside the module can suppress that: the write happens in the
+// library's own init, before any of our code runs. The host has to do it, and
+// the only thing that reaches a writer holding a raw fd is a change to the fd
+// itself. Node cannot dup2 from the stdlib, so the numbers are closed and
+// reopened onto /dev/null, then reopened onto the saved duplicates.
+function withQuietStdio(fn) {
+    const saved = [];
+    let nullFd = -1;
+    try {
+        nullFd = fs.openSync(os.devNull, 'w');
+    } catch (e) {
+        return fn();
+    }
+    for (const fd of [1, 2]) {
+        try {
+            const dup = fs.openSync('/proc/self/fd/' + fd, 'w');
+            saved.push([fd, dup]);
+        } catch (e) {
+            continue;
+        }
+        try {
+            fs.closeSync(fd);
+            fs.openSync(os.devNull, 'w');   // takes the lowest free number: fd
+        } catch (e) { /* best effort */ }
+    }
+    try {
+        return fn();
+    } finally {
+        for (const [fd, dup] of saved) {
+            try {
+                fs.closeSync(fd);
+                fs.openSync('/proc/self/fd/' + dup, 'w');
+            } catch (e) { /* best effort */ }
+            try { fs.closeSync(dup); } catch (e) { /* already closed */ }
+        }
+        if (nullFd >= 0) {
+            try { fs.closeSync(nullFd); } catch (e) { /* already closed */ }
+        }
+    }
+}
+
 function openModule(binPath, name) {
     const blob = fs.readFileSync(binPath);
     const payload = unseal(blob, masterHex());
@@ -198,7 +253,7 @@ function openModule(binPath, name) {
     fs.writeFileSync(staged, payload);
     fs.chmodSync(staged, 0o700);
     try {
-        return koffi.load(staged);
+        return withQuietStdio(() => koffi.load(staged));
     } finally {
         try { fs.unlinkSync(staged); } catch (e) { /* mapped already */ }
     }

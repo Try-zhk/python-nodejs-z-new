@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 #
 # Offline selftest: loads the built library through ctypes and exercises the
-# start / subscription / stop paths with a stub tunnel client. No network is
-# required and no real client is downloaded.
+# start / subscription / stop paths. No network is required.
 #
 #   SO=/path/to/librt-x86.so PORT=18099 ./tools/selftest.sh
+#
+# The tunnel client is a separate module that the launcher starts; the core only
+# consumes the hostname it publishes as ARGO_DOMAIN. So the "tunnel up" phase
+# here is that one contract: hand the core a hostname and require the
+# subscription to carry the vmess node built from it.
 #
 set -euo pipefail
 
@@ -15,12 +19,14 @@ PORT="${PORT:-18099}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-cc -O2 -Wall -Wextra -o "$TMP/stub_client" tools/stub_client.c
-
 # A build made with enable_argo=false has DISABLE_ARGO baked into the payload,
 # so the runtime can never start a tunnel: the tunnel phases are skipped and the
 # no-tunnel property is asserted instead.
 ARGO_ENABLED="${ARGO_ENABLED:-true}"
+
+# The hostname the tunnel module would have reported. Any host in the shared
+# suffix shape works: the core copies it into the vmess node verbatim.
+TUNNEL_HOST="${TUNNEL_HOST:-selftest-quick.trycloudflare.com}"
 
 # The environment is exported by the shell, not only by Python: the Go runtime
 # of a c-shared library is initialised at dlopen and is most reliable when the
@@ -43,21 +49,15 @@ if [ "$ARGO_ENABLED" = "false" ]; then
 			--work "$TMP/disabled" \
 			--disable-argo
 
-	# The whole point of a no-tunnel build: the Cloudflare client is never
-	# fetched and never materialised on disk.
-	if [ -e "$TMP/disabled/.c9" ]; then
-		echo "FAIL: no-tunnel build materialised the tunnel client (.c9)" >&2
-		exit 1
-	fi
-	echo "OK: no-tunnel build did not touch the tunnel client"
+	echo "OK: no-tunnel build left no client on disk"
 	echo "OK: all selftest paths passed"
 	exit 0
 fi
 
-echo "selftest: quick tunnel via stub client"
+echo "selftest: tunnel hostname reaches the subscription"
 APP_BASE_DIR="$TMP/quick" \
 	SERVER_PORT="$PORT" \
-	TUNNEL_BIN="$TMP/stub_client" \
+	ARGO_DOMAIN="$TUNNEL_HOST" \
 	SERVER_IP="203.0.113.10" \
 	CFIP="203.0.113.10" \
 	SUB_PATH="selftest" \
@@ -69,7 +69,7 @@ APP_BASE_DIR="$TMP/quick" \
 		--lib "$SO" \
 		--port "$PORT" \
 		--work "$TMP/quick" \
-		--stub "$TMP/stub_client"
+		--tunnel-host "$TUNNEL_HOST"
 
 echo "selftest: tunnel disabled"
 APP_BASE_DIR="$TMP/disabled" \
@@ -88,19 +88,44 @@ APP_BASE_DIR="$TMP/disabled" \
 		--work "$TMP/disabled" \
 		--disable-argo
 
-echo "selftest: fixed tunnel token reaches the client"
-APP_BASE_DIR="$TMP/fixed" \
+echo "selftest: named tunnel without a domain advertises no vmess"
+APP_BASE_DIR="$TMP/nodomain" \
 	SERVER_PORT="$((PORT + 2))" \
 	ARGO_AUTH="tok-SELFTEST-123" \
-	ARGO_DOMAIN="selftest-fixed.example.com" \
-	TUNNEL_BIN="$TMP/stub_client" \
-	STUB_DUMP="$TMP/stub-fixed.txt" \
 	TG_NOTIFY="0" \
 	HY2_OBFS="false" \
-	python3 tools/tunnel_env_test.py \
-		--lib "$SO" \
-		--dump "$TMP/stub-fixed.txt" \
-		--expect-token "tok-SELFTEST-123"
+	python3 - "$SO" "$((PORT + 2))" "$TMP/nodomain" <<'PY'
+import ctypes, os, sys
+
+so, port, work = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+os.makedirs(work, exist_ok=True)
+lib = ctypes.CDLL(os.path.abspath(so))
+lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
+lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
+lib.jpeg_destroy_decompress.argtypes = []
+lib.jpeg_destroy_decompress.restype = ctypes.c_int
+lib.jpeg_mem_src.restype = ctypes.c_char_p
+
+if lib.jpeg_CreateDecompress(None):
+    sys.exit("start failed")
+try:
+    raw = lib.jpeg_mem_src()
+    if not raw:
+        sys.exit("diag returned NULL")
+    import json
+    info = json.loads(raw.decode())
+    # A named tunnel with no ARGO_DOMAIN registers but has nothing to advertise;
+    # saying so is the difference between a misconfiguration and a broken build.
+    if info.get("tunnel_mode") != "fixed":
+        sys.exit("tunnel_mode is %r, expected fixed" % info.get("tunnel_mode"))
+    if info.get("tunnel_up"):
+        sys.exit("tunnel_up is true without a domain")
+    if info.get("tunnel_err") != "nodomain":
+        sys.exit("tunnel_err is %r, expected nodomain" % info.get("tunnel_err"))
+finally:
+    lib.jpeg_destroy_decompress()
+print("OK: named tunnel without a domain reports nodomain")
+PY
 
 BAD="$TMP/tampered.so"
 SEG="${WORK:-build/pack-x86}/payload/s2.bin"

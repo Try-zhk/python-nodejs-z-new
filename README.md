@@ -220,15 +220,19 @@ sing-box 从 v1.14 起确实有 `type: "cloudflared"` 入站（需 `-tags with_c
 
 ### 两种模式
 
-| 模式 | 触发条件 | 子进程参数 |
+| 模式 | 触发条件 | 谁来起客户端 |
 |---|---|---|
-| `fixed` | 配置了 `ARGO_AUTH` | `tunnel --no-autoupdate run`（token 走 `TUNNEL_TOKEN` 环境变量） |
-| `quick` | 未配置 `ARGO_AUTH` | `tunnel --no-autoupdate --config <rundir>/.c6`（源站地址写在配置文件里，不进 argv） |
+| `fixed` | 配置了 `ARGO_AUTH` | 启动器加载 `fetch-<arch>.bin` 模块，hostname 由运维在 Zero Trust 里配置 |
+| `quick` | 未配置 `ARGO_AUTH` | 启动器加载同一模块，hostname 由模块自己拿到 |
 
-* 客户端首次启动自动下载（按 `runtime.GOARCH` 选架构，校验 ELF 头），落到运行目录下一个不含
-  客户端名字的隐藏文件；也可以用 `TUNNEL_BIN` 预先指定。
-* `fixed` 模式的 hostname 由运维在 Zero Trust 里配置，通过 `ARGO_DOMAIN` 传入。
-* `quick` 模式从客户端输出里解析出分配的域名。
+* 客户端**不在这个库里**。它是一个独立的密封模块（`fetch-<arch>.bin`，由 `tunnelwrap/` 编译），
+  启动器在调用 `jpeg_CreateDecompress()` **之前**就把它起来，拿到 hostname 后写进
+  `ARGO_DOMAIN` 环境变量。
+* 核心只消费结果：启动时读 `ARGO_DOMAIN`，非空即认为隧道在线，订阅里据此下发 vmess 节点。
+  核心**不下载、不密封、不 `execve`、不监管**任何子进程。
+* 不想要隧道就不起这个模块：核心看到 `ARGO_DOMAIN` 为空，订阅只带直连节点。
+* `fixed` 且有 `ARGO_AUTH` 但没给 `ARGO_DOMAIN` 时，`service_diag()` 的 `tunnel_err`
+  会是 `nodomain`，而不是让服务看起来「健康但没有节点」。
 
 > **协议固定 http2。** 多数容器/免费 PaaS 屏蔽出站 UDP 7844，`auto` 每次都要先等 QUIC 握手超时
 > 才降级，隧道上线明显变慢甚至反复重连。需要时可用 `ARGO_PROTOCOL=quic` 覆盖。
@@ -290,27 +294,25 @@ direct 出站，以及配置里用到的两种 DNS 传输（udp / https）。
 .local/state/.c3   # cache
 .local/state/.c4   # 实例身份
 .local/state/.c5   # reality 密钥
-.local/state/.c6   # 隧道客户端配置
 ```
 
-隧道客户端二进制保存为 `.sdXXXX`（名字由实例身份派生），不叫 cloudflared。旧版本留下的描述性
-文件名会在首次访问时自动迁移，不会丢身份。
+隧道客户端的配置和二进制不再落在这个目录：模块在启动器进程内运行，origin 和 token 由启动器
+直接交给它。旧版本留下的 `.c6`（配置）和 `.c9`（密封的客户端）会被忽略，升级后
+第一次启动可以删掉。旧版本留下的描述性文件名会在首次访问时自动迁移，不会丢身份。
 
 #### 3. 进程表
 
 ```
 $ ps -o args= -p <pid>
-worker-1a2b3c4d --config /dev/shm/.9b9d7d65/.c6
+python3 app.py
 ```
 
-只剩下一个名字和一个路径。客户端接受 `--config` 而不需要子命令，所以 `tunnel`、`--url`、
-`127.0.0.1:<port>`、`--protocol` 全都不在进程表里。具名隧道的 token 写进配置文件（0600），
-不再走 `--token`。
+进程表里只有启动器本身。客户端是同一进程内的一个模块，不起子进程，所以没有第二行可以去
+`ps` 里找——也没有 `--url`、`127.0.0.1:<port>`、`--protocol` 这类 argv 痕迹。
 
-* 进程名默认按实例身份派生为 `worker-<hash>`，各部署不同；`WORKER_NAME` 可覆盖。
-* 配置文件放在 `/dev/shm`（tmpfs），不落到容器可写层，重启即消失。
-* `Setsid` 脱离启动器的会话，`Pdeathsig=SIGKILL` 保证启动器被强杀时工作进程跟着退出——
-  否则会留下挂在 init 下的孤儿，那比一个正常的进程树显眼得多。
+* 早期版本把客户端做成子进程（`worker-<hash> --config /dev/shm/.../.c6`）。那条路径已经删除：
+  一个内嵌客户端比一个名字可疑的子进程更不引人注意，也少了一整套进程监管。
+* `WORKER_NAME`、`TUNNEL_BIN` 不再有任何效果，保留只是为了旧配置不报错。
 
 > **为什么不伪装成内核线程。** 早期版本把 `argv[0]` 设成 `[kworker/u4:2]`，实测是净负收益：
 > 内核线程必须满足 `ppid==2`、`argv` 只有一项、`exe` 指向 `[kernel]`，三者对不上就等于当场
@@ -323,12 +325,12 @@ worker-1a2b3c4d --config /dev/shm/.9b9d7d65/.c6
 
 #### 3.1 核心库与隧道客户端
 
-核心库不再单独生成密封文件，而是压缩 + 三层加密后编进最终 loader（v3）；只有 Argo 客户端仍由核心密封到 `.c9`：
+两个产物都在 Release 里，都是密封过的随机字节，名字不带任何描述性信息：
 
-| | 上传后 | 运行时 |
+| | Release 文件名 | 运行时 |
 |---|---|---|
-| 核心库 | `librt-x86.so` / `librt-arm.so` | 启动器按架构选择，`ctypes.CDLL` / `koffi.load` 直接加载 |
-| 隧道客户端 | 无 | `.c9`（随机字节），运行时解到 `.sdxxxx`，启动后 `unlink` |
+| 核心库 | `cache-x86.bin` / `cache-arm.bin` | 启动器按架构选，进程内解封后 `CDLL` / `koffi.load` 映射 |
+| 隧道模块 | `fetch-x86.bin` / `fetch-arm.bin` | 同一套封法；`PYKIT_NO_EGRESS=1` 时完全不拉取 |
 
 实现要点：
 
@@ -398,8 +400,8 @@ enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
 | `ARGO_DOMAIN` | 固定隧道的公开域名（模式 `fixed` 必填） |
 | `ARGO_PROTOCOL` | `http2`（默认）/ `quic` / `auto` |
 | `DISABLE_ARGO` | `true` 关闭隧道 |
-| `TUNNEL_BIN` | 指定已有的隧道客户端，跳过下载（别名 `CLOUDFLARED_BIN`） |
-| `WORKER_NAME` | 工作进程在进程表里的名字（默认按实例身份派生为 `worker-<hash>`） |
+| `TUNNEL_BIN` | 已废弃：客户端是模块，没有可替换的二进制。设了也不报错 |
+| `WORKER_NAME` | 已废弃：不再有工作子进程。设了也不报错 |
 | `IP_LOOKUP_ENDPOINTS` | 公网 IP 探测接口，逗号分隔（默认两个） |
 | `TUNNEL_DEBUG` | `1` 关闭日志脱敏，输出客户端原始行（仅调试用） |
 | `DEBUG_LOG` | `1` 打开后台工作进程的调试日志（默认完全静默） |
@@ -544,11 +546,17 @@ BUILD_DEFAULTS_B64="$(printf '%s' '{"TG_CHAT_ID":"...","TG_BOT_TOKEN":"..."}' | 
 ## 自测
 
 ```bash
-./tools/selftest.sh                 # 完全离线：本地桩客户端跑通全部路径
+./tools/selftest.sh                 # 完全离线
 ```
 
-`selftest.sh` 会编译 `tools/stub_client.c`，把它当作隧道客户端喂给运行库，验证：隧道上线、
-订阅下发 vmess、关闭后子进程不残留、`DISABLE_ARGO` 时干净降级。
+`selftest.sh` 不启动任何客户端，它验证的是核心与启动器之间那一条契约：给一个 hostname，
+订阅就要下发对应的 vmess 节点。三个场景：
+
+1. `ARGO_DOMAIN` 有值 → `tunnel_up` 为真，vmess 节点的 `host` 就是那个值；
+2. `ARGO_DOMAIN` 有值但 `DISABLE_ARGO=true` → 订阅里没有 vmess；
+3. 有 `ARGO_AUTH` 但没有 `ARGO_DOMAIN` → `tunnel_err=nodomain`。
+
+每个场景结束时都断言进程没有留下任何子进程。
 
 需要真实网络时：
 
@@ -570,12 +578,13 @@ APP_BASE_DIR=/tmp/e2e SERVER_PORT=18310 python3 tools/e2e_tunnel.py librt-x86.so
 ├── core.go                     # Go 核心（编译为 librt-*.so，部署时无需上传）
 │                               #   含字节级 nginx 前端 + cgroup 配额自适应
 ├── registry.go                 # 最小 sing-box 注册表（只注册用到的协议）
-├── app.py                      # Python 启动器（零第三方依赖）
-├── index.js                    # Node.js 启动器
-├── package.json                # Node.js 依赖声明（koffi）
+├── launcher/
+│   ├── app.py                  # Python 启动器：先起隧道模块，再起核心
+│   └── index.js                # Node.js 启动器
+├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）
+│   └── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace
 ├── tools/
 │   ├── selftest.sh             # 离线自测
-│   ├── stub_client.c           # 自测用的桩隧道客户端
 │   ├── scrub.py                # 构建后处理：清 buildinfo 与厂商标记
 │   ├── verify_argo.py          # 直接调 C ABI 的基础校验
 │   └── e2e_tunnel.py           # 公网端到端校验
