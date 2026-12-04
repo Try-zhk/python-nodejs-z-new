@@ -82,7 +82,6 @@ func start(localURL string) int {
 	// reaches a writer holding a raw fd number. The old descriptors are kept so
 	// a failed start can put them back.
 	restore := redirectStdioToPipe()
-	pipeR := g_pipeR
 	if restore != nil {
 		g_restoreStdio = restore
 	}
