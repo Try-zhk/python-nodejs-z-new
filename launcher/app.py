@@ -27,6 +27,7 @@ anything is XOR-masked the same way.
 import ctypes
 import hashlib
 import hmac
+import io
 import os
 import platform
 import signal
@@ -243,20 +244,40 @@ def unseal(blob, key):
 def open_module(bin_path, name="lib"):
     """Unseal one module and map it into this process.
 
-    The plaintext is staged as a short-lived dot-file, mapped, and unlinked --
-    the same pattern the native loader chose over memfd: ".cc1a (deleted)"
-    reads as an ordinary replaced temp file, "/memfd:xxx (deleted)" reads as
-    fileless execution.
+    The plaintext streams to disk in chunks instead of being decompressed
+    into one buffer: a 42 MB module used to sit fully in the python heap
+    during startup, which is what made the boot RSS spike. The staged file
+    is mapped and unlinked immediately -- the same pattern the native loader
+    chose over memfd: ".cc1a (deleted)" reads as an ordinary replaced temp
+    file, "/memfd:xxx (deleted)" reads as fileless execution.
     """
     with open(bin_path, "rb") as handle:
         blob = handle.read()
-    payload = unseal(blob, master())
-    if payload[:4] != b"\x7fELF":
-        raise ValueError("module did not decrypt to an ELF")
+    if len(blob) < _SALT + _NONCE + _TAG:
+        raise ValueError("blob too short")
+    salt = blob[:_SALT]
+    nonce = blob[_SALT:_SALT + _NONCE]
+    body = blob[_SALT + _NONCE:]
+    derived = hashlib.sha256(_LABEL + salt + master()).digest()
+    packed = _aead_open(derived, nonce, salt, body)
+    del blob
+
     staged = os.path.join(os.path.dirname(os.path.abspath(bin_path)),
                           "." + name + os.urandom(2).hex())
-    with open(staged, "wb") as handle:
-        handle.write(payload)
+    dctx = zstd.ZstdDecompressor()
+    with open(staged, "wb") as out:
+        with dctx.stream_reader(io.BytesIO(packed)) as reader:
+            while True:
+                chunk = reader.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+    del packed
+
+    with open(staged, "rb") as check:
+        if check.read(4) != b"\x7fELF":
+            os.unlink(staged)
+            raise ValueError("module did not decrypt to an ELF")
     os.chmod(staged, 0o700)
     try:
         return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)

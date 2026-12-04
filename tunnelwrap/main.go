@@ -7,8 +7,11 @@ import "C"
 
 import (
 	"bufio"
+	"io"
+	"log"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"unsafe"
@@ -19,6 +22,22 @@ import (
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
 	"github.com/cloudflare/cloudflared/metrics"
 )
+
+// init runs when the module is mapped, before anything in it gets a chance
+// to write. Two things matter here:
+//
+//   - the standard log package captured the REAL stderr at package init,
+//     before start() swaps os.Stderr to the capture pipe. Anything in this
+//     module that writes through it (quic-go's buffer-size complaint, for
+//     one, which prints a github.com/quic-go URL -- a loud fingerprint)
+//     would reach the panel console. Pointing the logger at discard closes
+//     that hole for good.
+//   - the client is a guest in a metered process: half the default GC target
+//     keeps the heap tight without thrashing.
+func init() {
+	log.SetOutput(io.Discard)
+	debug.SetGCPercent(40)
+}
 
 var (
 	mu      sync.Mutex
@@ -63,15 +82,17 @@ func start(localURL string) int {
 	app.Commands = tunnel.Commands()
 	tunnel.Init(info, quit)
 
-	args := []string{"cf", "tunnel", "--no-autoupdate", "--url", localURL}
+	args := []string{"cf", "tunnel", "--no-autoupdate",
+		"--protocol", "http2", "--url", localURL}
 	go func() { _ = app.Run(args) }()
 
 	running = true
 	return 0
 }
 
-// drain reads the captured output forever, recording the quick-tunnel host.
-// It has to keep reading: a full pipe would stall the client.
+// drain reads the captured output forever, recording the quick-tunnel host
+// and discarding everything else. It has to keep reading: a full pipe would
+// stall the client. The client's own logs never reach the panel console.
 func drain(pipeR *os.File) {
 	scanner := bufio.NewScanner(pipeR)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
