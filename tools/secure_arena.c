@@ -20,10 +20,6 @@
 #define MADV_WIPEONFORK 18
 #endif
 
-#if defined(ARENA_NO_WIPE) && !defined(ARENA_TEST)
-#error "ARENA_NO_WIPE is a test-only build flag"
-#endif
-
 #define ARENA_ALIGN 16
 
 typedef struct {
@@ -112,7 +108,12 @@ size_t secure_arena_wipe(void *ptr, void **base_out)
 	size_t total = ARENA_ALIGN + size;
 	if (base_out != NULL)
 		*base_out = base;
-#ifndef ARENA_NO_WIPE
+	/*
+	 * Unconditional. There used to be an ARENA_NO_WIPE build flag so a test
+	 * could observe what the allocator would have left behind; the test is
+	 * gone, and a switch that turns off the wipe on a memory that holds a
+	 * decrypted core is not something to keep around for its own sake.
+	 */
 	{
 		volatile unsigned char *v = (volatile unsigned char *)base;
 		size_t i;
@@ -120,7 +121,6 @@ size_t secure_arena_wipe(void *ptr, void **base_out)
 			v[i] = 0;
 		}
 	}
-#endif
 	(void)syscall(SYS_munlock, base, total);
 	g_live -= size;
 	return total;
