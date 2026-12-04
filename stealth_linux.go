@@ -156,14 +156,20 @@ func snapshotEnv() {
 	// libc, so a late write or an in-place scrub is reflected rather than
 	// remembered.
 	for k := range app.envOverrides {
-		if v, ok := envFromLibc(k); ok {
+		v, usable, present := envFromLibcPresent(k)
+		switch {
+		case usable:
 			app.envOverrides[k] = v
-			continue
-		}
-		// Present to libc but empty means the scrub zeroed it; drop the stale
-		// value instead of serving something the block no longer holds.
-		if _, present := envFromLibcPresent(k); present {
+		case present:
+			// Set to an empty string: either the launcher meant it or a scrub
+			// zeroed it. Both mean there is no value to serve, and keeping the
+			// remembered one would hand out something the block no longer
+			// holds.
 			app.envOverrides[k] = ""
+		case present == false && v == "" && !usable:
+			// Not set at all any more. Leave the remembered value in place:
+			// the kernels' /proc view is exec-time only, so absence here does
+			// not prove the variable was never there.
 		}
 	}
 }
