@@ -572,42 +572,92 @@ func (s *runtimeState) initConfig() {
 	}
 }
 
+// resolveStableUUID returns the node identity.
+//
+// Order, highest priority first:
+//
+//	1. UUID / UID / TUUID / PASSWORD / PROXY_PASSWORD from the environment.
+//	   An operator who sets one has decided the value; nothing overrides it.
+//
+//	2. The file on disk (.c4). Whatever is in it wins, unconditionally -- it
+//	   was written by a boot that already worked out the identity, and a later
+//	   boot has nothing better to say about it.
+//
+//	3. Derived from the address, for a host that has never run before. This is
+//	   what makes two deployments of the same image differ: identical software,
+//	   different addresses, different UUIDs.
+//
+//	4. Derived from machine-id + hostname, for a host with no usable address
+//	   (offline, loopback only, no interface).
+//
+// The read is deliberately not conditional on the address still matching. A
+// deployment that changes its address, or a container that is rebuilt with a
+// new one, keeps the identity it already has: rotating it would invalidate
+// every client configuration for no benefit. Delete .c4 to force a new one.
 func (s *runtimeState) resolveStableUUID() string {
 	idPath := s.statePath("machine.id")
+
 	for _, k := range []string{"UUID", "UID", "TUUID", "PASSWORD", "PROXY_PASSWORD"} {
 		if v := s.getEnv(k, ""); len(v) >= 8 {
 			_ = os.WriteFile(idPath, []byte(v+"\n"), 0600)
 			return v
 		}
 	}
+
+	// Whatever is on disk wins.
 	if raw, err := os.ReadFile(idPath); err == nil {
-		txt := strings.TrimSpace(string(raw))
-		if len(txt) >= 8 {
+		if txt := strings.TrimSpace(string(raw)); len(txt) >= 8 {
 			return txt
 		}
 	}
-	var seedParts []string
-	for _, p := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
-		if b, err := os.ReadFile(p); err == nil {
-			if t := strings.TrimSpace(string(b)); t != "" {
-				seedParts = append(seedParts, t)
-				break
+
+	seed := ""
+	if ip := s.primaryIP(); ip != "" {
+		seed = "ip|" + ip
+	} else {
+		var parts []string
+		for _, p := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+			if b, err := os.ReadFile(p); err == nil {
+				if t := strings.TrimSpace(string(b)); t != "" {
+					parts = append(parts, t)
+					break
+				}
 			}
 		}
+		if host, err := os.Hostname(); err == nil && host != "" {
+			parts = append(parts, host)
+		}
+		seed = strings.Join(parts, "|")
+		if seed == "" {
+			seed = "app-runtime-stable-seed"
+		}
+		seed = "host|" + seed
 	}
-	if host, err := os.Hostname(); err == nil {
-		seedParts = append(seedParts, host)
+
+	uid := uuidFromSeed(seed)
+	_ = os.WriteFile(idPath, []byte(uid+"\n"), 0600)
+	return uid
+}
+
+// primaryIP is the address the identity is derived from on first boot.
+func (s *runtimeState) primaryIP() string {
+	if v := s.panelIP(); v != "" {
+		return v
 	}
-	seed := strings.Join(seedParts, "|")
-	if seed == "" {
-		seed = "app-runtime-stable-seed"
-	}
+	return hostIP()
+}
+
+// uuidFromSeed builds a UUID-shaped string from a seed.
+//
+// The version and variant bits are set so the result is a well-formed v4 UUID:
+// clients validate the shape, and a string that merely looks like one is
+// rejected by some of them.
+func uuidFromSeed(seed string) string {
 	sum := sha256.Sum256([]byte(seed))
 	sum[6] = (sum[6] & 0x0f) | 0x40
 	sum[8] = (sum[8] & 0x3f) | 0x80
-	uid := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
-	_ = os.WriteFile(idPath, []byte(uid+"\n"), 0600)
-	return uid
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }
 
 // ============================================================================
@@ -1161,6 +1211,62 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 		}
 	}
 	return lastErr
+}
+
+// panelIP returns the address the panel handed us, without any network I/O.
+//
+// Split out of detectPublicIP because the identity needs it before the service
+// starts: detectPublicIP falls back to an HTTP lookup, which can block for
+// seconds and must never sit in the path of UUID resolution.
+//
+// The order matters. An operator-supplied PUBLIC_IP or DOMAIN wins over the
+// allocation, since that is the address clients actually reach. A private
+// allocation is returned only when nothing public was given, because on a
+// NAT'ed panel host it is still a stable identity even though it is not
+// routable.
+func (s *runtimeState) panelIP() string {
+	private := ""
+	for _, k := range []string{
+		"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
+		"DOMAIN", "PUBLIC_DOMAIN", "PUBLIC_HOST", "CF_DOMAIN",
+		"RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME", "KOYEB_PUBLIC_DOMAIN",
+		"ZEABUR_WEB_URL", "SPACE_HOST", "PUBLIC_IP", "NODE_IP",
+	} {
+		v := s.getEnv(k, "")
+		if v == "" {
+			continue
+		}
+		if idx := strings.Index(v, "://"); idx != -1 {
+			v = v[idx+3:]
+		}
+		v = strings.SplitN(v, "/", 2)[0]
+		if strings.HasPrefix(v, "[") && strings.Contains(v, "]") {
+			v = v[1:strings.Index(v, "]")]
+		} else if strings.Count(v, ":") == 1 {
+			v = strings.SplitN(v, ":", 2)[0]
+		}
+		if v == "" || v == "0.0.0.0" || v == "127.0.0.1" || v == "localhost" {
+			continue
+		}
+		if ip := net.ParseIP(v); ip != nil && !isPrivateIP(ip) {
+			return v
+		}
+		if private == "" {
+			private = v
+		}
+	}
+	return private
+}
+
+// hostIP falls back to this machine's own interface addresses when the panel
+// did not provide one. Offline, and enough to tell two hosts apart.
+func hostIP() string {
+	for _, addr := range localAddrs() {
+		if net.ParseIP(addr) != nil {
+			return addr
+		}
+	}
+	return ""
 }
 
 func (s *runtimeState) detectPublicIP() string {
