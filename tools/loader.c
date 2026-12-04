@@ -634,6 +634,20 @@ static void *map_image(int fd, const char *path, int is_memfd)
 		return handle;
 	}
 
+	/*
+	 * dlopen first, then unlink.
+	 *
+	 * There is a window between the two where the image has a name in /dev/shm
+	 * and anything running as the same uid could copy it. It is microseconds
+	 * wide and needs a reader already spinning on the directory, and the
+	 * alternative that removes it -- dlopen through /proc/self/fd -- does not
+	 * work: glibc resolves that symlink back to a pathname, and the name is
+	 * exactly what was just removed. memfd is the only form with no window at
+	 * all, and that is the form this change exists to stop using.
+	 *
+	 * So the order stays. What matters for /proc is the state the process
+	 * settles in, and that is the ordinary `(deleted)` one.
+	 */
 	close(fd);
 	handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	saved = errno;

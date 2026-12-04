@@ -25,6 +25,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -82,15 +83,46 @@ def wait_for(what, fn, timeout):
 
 
 def assert_memfd_mapping():
+    """The core is mapped from something temporary and unnamed, not from disk.
+
+    This used to require "memfd:" in maps, which was a test of the old
+    implementation rather than of the property that matters. The loader now
+    prefers a tmpfs scratch file that is unlinked straight away, because
+    `memfd:something` in /proc is itself a distinguishing line; that renders as
+    `.k1a2b3 (deleted)` instead.
+
+    What is actually being asserted: the image is not a path on the container's
+    writable layer. Either form satisfies that, and a real file path does not.
+    """
     try:
         with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as f:
             maps = f.read()
     except OSError as exc:
         raise SystemExit("cannot inspect /proc/self/maps: %s" % exc)
-    if "memfd:" not in maps:
-        raise SystemExit("loader did not dlopen the core from memfd")
+
     if "memfd:lrt" in maps:
         raise SystemExit("loader still uses the static memfd name lrt")
+
+    # Two acceptable forms: a tmpfs scratch file that was unlinked right after
+    # being mapped, or an anonymous memfd. Anything else means the plaintext
+    # core is reachable by path, which is the case this check is for.
+    #
+    # `(deleted)` is what the kernel appends when a mapped file loses its last
+    # name, so it is also proof the file is gone from the filesystem.
+    scratch = re.search(r"/(?:dev/shm|tmp)/\.k[0-9a-f]+ \(deleted\)", maps)
+    anonymous = re.search(r"memfd:(?!lrt)[^\s]+", maps)
+    if not scratch and not anonymous:
+        raise SystemExit(
+            "loader did not map the core from a temporary image: neither a "
+            "deleted scratch file nor a memfd appears in /proc/self/maps")
+
+    # A plain path under the working tree would mean the plaintext core sat on
+    # the writable layer, which is the thing this check exists to catch.
+    for line in maps.splitlines():
+        if "/.k" in line or "memfd:" in line:
+            continue
+        if re.search(r"/(?:home|app|container|workspace|root)/\S+\.so", line):
+            raise SystemExit("core appears to be mapped from disk: %s" % line.strip())
 
 
 def wait_port(port, timeout):
