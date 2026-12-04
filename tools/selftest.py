@@ -199,7 +199,23 @@ def main():
         if not args.disable_argo:
             # No child process to wait for: tunnel_up is a pure function of
             # ARGO_DOMAIN, which the environment already carried at dlopen.
-            info = wait_for("tunnel_up", lambda: (lambda d: d if d.get("tunnel_up") else None)(diag(lib)), 30)
+            #
+            # Poll without raising first: when the wait times out, the whole
+            # diag is printed instead of one field. "tunnel_up stayed false"
+            # has two very different causes -- the core never read the variable,
+            # or the core never finished starting -- and the rest of the object
+            # is what tells them apart.
+            info = {}
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                info = diag(lib)
+                if info.get("tunnel_up"):
+                    break
+                time.sleep(0.1)
+            if not info.get("tunnel_up"):
+                raise SystemExit(
+                    "tunnel_up never became true; diag=%r  ARGO_DOMAIN=%r"
+                    % (info, os.environ.get("ARGO_DOMAIN")))
             if info.get("tunnel_mode") != "quick":
                 raise SystemExit("tunnel_mode is %r, expected quick"
                                  % info.get("tunnel_mode"))

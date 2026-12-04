@@ -2104,6 +2104,18 @@ func rt0(profile *C.char) *C.char {
 			tunnelMode = "quick"
 		}
 	}
+
+	if err := app.startEmbeddedEngine(); err != nil {
+		app.abortStart()
+		return C.CString(err.Error())
+	}
+
+	// Recorded after the engine is up, not before.
+	//
+	// abortStart() clears the tunnel state on a failed start, and it used to run
+	// after this block was already written -- so a start that failed once and
+	// succeeded on retry came up with tunnel_up false and advertised no vmess
+	// node, even though ARGO_DOMAIN was right there in the environment.
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
 	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""
@@ -2116,11 +2128,6 @@ func rt0(profile *C.char) *C.char {
 		app.tunnelErr = "nodomain"
 	}
 	app.mu.Unlock()
-
-	if err := app.startEmbeddedEngine(); err != nil {
-		app.abortStart()
-		return C.CString(err.Error())
-	}
 
 	if app.realStand {
 		// REALITY owns its own port, so the camouflage site owns the public one.
