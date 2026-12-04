@@ -128,29 +128,24 @@ jobs:
           set -euo pipefail
           python3 tools/preflight.py || true
 
-      - name: Tunnel client URL decodes and is reachable
+      - name: Tunnel module builds against a reachable client
+        # The core no longer downloads the client; the tunnel module links it in
+        # at build time. What is still worth checking here is that the pinned
+        # dependency resolves -- the `so` job compiles against it later, and a
+        # dead pin would surface there as a confusing compile error instead of a
+        # network failure.
         run: |
           set -euo pipefail
-          url=$(python3 - <<'PY'
-          import re
-          src = open("core.go", encoding="utf-8").read()
-          m = re.search(r"sTunnelURLBase\s*=\s*xd\(0x([0-9a-fA-F]+),\s*\[\]byte\{([^}]*)\}\)", src)
-          if not m:
-              raise SystemExit("sTunnelURLBase not found")
-          key = int(m.group(1), 16)
-          vals = [int(x, 0) for x in m.group(2).replace("\n", " ").split(",") if x.strip()]
-          base = bytes(b ^ key ^ (i & 0xff) for i, b in enumerate(vals)).decode()
-          print(base + "amd64")
-          PY
-          )
-          echo "url=$url"
-          curl -sSfL --max-time 180 -o /tmp/cf "$url"
-          size=$(stat -c%s /tmp/cf)
-          echo "size=$size"
-          test "$size" -gt 10000000 || { echo "::error::client looks truncated"; exit 1; }
-          head -c 4 /tmp/cf | od -An -c | grep -q '177   E   L   F' \
-            || { echo "::error::download is not an ELF"; exit 1; }
-          file /tmp/cf | sed 's/^/  /'
+          cd tunnelwrap
+          go mod download github.com/cloudflare/cloudflared
+          dir=$(go list -m -f '{{.Dir}}' github.com/cloudflare/cloudflared)
+          echo "client source: $dir"
+          test -d "$dir" || { echo "::error::cloudflared module did not resolve"; exit 1; }
+          test -d "$dir/cmd/cloudflared/tunnel" \
+            || { echo "::error::the tunnel command is missing from the pinned commit"; exit 1; }
+          grep -q 'func Init' "$dir/cmd/cloudflared/tunnel/"*.go \
+            || { echo "::error::tunnel.Init is not in the pinned commit"; exit 1; }
+          echo "pinned cloudflared resolves and exposes tunnel.Init"
 
   build:
     name: Build core (${{ matrix.target }})
