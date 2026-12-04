@@ -197,21 +197,46 @@ jobs:
           g = os.environ.get
           def s(k):
               return (str(g(k) or "")).strip()
+
+          # The keys below are the names the runtime reads, not the names shown
+          # in the workflow form.
+          #
+          # The form keeps argo_auth / sub_path / tg_chat_id because those are
+          # what an operator types into; the runtime reads TUNNEL_SECRET /
+          # API_PATH / NOTIFY_CHAT. Renaming the runtime's variables without
+          # this mapping silently discarded every build option -- the value went
+          # into buildDefaults under a key nothing ever looked up, and the
+          # compiled defaults took over.
+          #
+          # Form label -> runtime key:
+          #   enable_argo   -> OFFLINE_MODE   (only when unchecked)
+          #   argo_auth     -> TUNNEL_SECRET
+          #   argo_domain   -> PUBLIC_HOST
+          #   argo_protocol -> CDN_PROTOCOL
+          #   sub_path      -> API_PATH
+          #   sub_token     -> ACCESS_TOKEN
+          #   tg_chat_id    -> NOTIFY_CHAT
+          #   tg_bot_token  -> NOTIFY_TOKEN
           vals = {}
           if s("IN_ENABLE_ARGO").lower() == "false":
-              vals["DISABLE_ARGO"] = "true"
+              vals["OFFLINE_MODE"] = "true"
+
           pairs = {
-              "IN_ARGO_AUTH": "ARGO_AUTH",
-              "IN_ARGO_DOMAIN": "ARGO_DOMAIN",
-              "IN_ARGO_PROTOCOL": "ARGO_PROTOCOL",
-              "IN_SUB_PATH": "SUB_PATH",
-              "IN_SUB_TOKEN": "SUB_TOKEN",
-              "IN_TG_CHAT_ID": "TG_CHAT_ID",
-              "IN_TG_BOT_TOKEN": "TG_BOT_TOKEN",
+              "IN_ARGO_AUTH": "TUNNEL_SECRET",
+              "IN_ARGO_DOMAIN": "PUBLIC_HOST",
+              "IN_ARGO_PROTOCOL": "CDN_PROTOCOL",
+              "IN_SUB_PATH": "API_PATH",
+              "IN_SUB_TOKEN": "ACCESS_TOKEN",
+              "IN_TG_CHAT_ID": "NOTIFY_CHAT",
+              "IN_TG_BOT_TOKEN": "NOTIFY_TOKEN",
           }
           for src, dst in pairs.items():
               if s(src):
                   vals[dst] = s(src)
+
+          # advanced_json is passed through as-is so an operator can set
+          # anything the runtime reads, including keys with no form field. The
+          # old key names still work: getEnv falls back to them.
           adv = s("IN_ADVANCED_JSON")
           if adv:
               try:

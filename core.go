@@ -354,9 +354,21 @@ func (s *runtimeState) getEnv(key, def string) string {
 	if v, ok := s.lookupEnv(key); ok {
 		return v
 	}
-	// Compiled defaults are keyed by the same neutral names.
-	if v := strings.TrimSpace(buildDefaults[key]); v != "" {
-		return v
+	// Compiled defaults go through the same alias chain as the environment.
+	//
+	// The workflow writes the neutral names, but advanced_json passes whatever
+	// an operator typed straight through -- including an old spelling, which is
+	// still documented in older notes. Looking only for key here meant a value
+	// compiled in under ARGO_AUTH was never found by a lookup for TUNNEL_SECRET,
+	// and the setting silently did nothing.
+	names := []string{key}
+	if extra, ok := envAliases[key]; ok {
+		names = append(names, extra...)
+	}
+	for _, name := range names {
+		if v := strings.TrimSpace(buildDefaults[name]); v != "" {
+			return v
+		}
 	}
 	return def
 }
