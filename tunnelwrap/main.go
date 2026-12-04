@@ -1,7 +1,37 @@
 package main
 
 /*
+#cgo CFLAGS: -I${SRCDIR}/../tools
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include "rt_abi.h"
+
+static int abi_ok(const rt_view *v) {
+	if (v == NULL) {
+		return 0;
+	}
+	if (v->magic != RT_VIEW_MAGIC || v->version != RT_ABI_VERSION) {
+		return 0;
+	}
+	return 1;
+}
+
+// origin_url builds "http://127.0.0.1:<argoPort>" for fixed mode. The quick
+// tunnel derives its own origin from --url, so both paths end up handing
+// cloudflared a localhost address and never the panel's public one.
+static int origin_url(const rt_view *v, char *buf, int cap) {
+	int n;
+	if (v == NULL || buf == NULL || cap <= 0) {
+		return -1;
+	}
+	n = snprintf(buf, (size_t)cap, "http://127.0.0.1:%d", (int)v->argoPort);
+	if (n < 0 || n >= cap) {
+		return -1;
+	}
+	return n;
+}
 */
 import "C"
 
@@ -138,6 +168,76 @@ func cf_host() *C.char {
 		return nil
 	}
 	return C.CString(h)
+}
+
+// ---------------------------------------------------------------------------
+// rt_abi.h surface -- what the loader resolves with dlsym.
+//
+// The cf_* exports above stay so a hand-rolled launcher that already binds them
+// keeps working; the rt_* block is the contract the three-module loader uses.
+// ---------------------------------------------------------------------------
+
+//export rt_tun_probe
+func rt_tun_probe(v *C.rt_view) C.int {
+	if C.abi_ok(v) == 0 {
+		return C.int(C.RT_ERR_ABI)
+	}
+	return C.int(C.RT_CAP_TUNNEL)
+}
+
+//export rt_tun_start
+func rt_tun_start(v *C.rt_view) C.int {
+	if C.abi_ok(v) == 0 {
+		return C.int(C.RT_ERR_ABI)
+	}
+	// The origin always points at the loopback port the core listens on; the
+	// public hostname is never handed to the client.
+	var buf [64]C.char
+	const cap = C.int(64)
+	if C.origin_url(v, &buf[0], cap) < 0 {
+		return C.int(C.RT_ERR_ARG)
+	}
+	rc := start(C.GoString(&buf[0]))
+	if rc != 0 {
+		return C.int(C.RT_ERR_STATE)
+	}
+	return C.int(C.RT_OK)
+}
+
+//export rt_tun_stop
+func rt_tun_stop(v *C.rt_view) C.int {
+	if C.abi_ok(v) == 0 {
+		return C.int(C.RT_ERR_ABI)
+	}
+	if cf_stop() != 0 {
+		return C.int(C.RT_ERR_STATE)
+	}
+	return C.int(C.RT_OK)
+}
+
+//export rt_tun_host
+func rt_tun_host(v *C.rt_view, buf *C.char, cap C.int) C.int {
+	if C.abi_ok(v) == 0 {
+		return C.int(C.RT_ERR_ABI)
+	}
+	if buf == nil || cap <= 0 {
+		return C.int(C.RT_ERR_ARG)
+	}
+	hostMu.Lock()
+	h := hostname
+	hostMu.Unlock()
+	if h == "" {
+		dst := unsafe.Slice((*byte)(unsafe.Pointer(buf)), 1)
+		dst[0] = 0
+		return 0
+	}
+	if len(h) >= int(cap) {
+		return C.int(C.RT_ERR_ARG)
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(cap))
+	copy(dst, h)
+	dst[len(h)] = 0
+	return C.int(len(h))
 }
 
 func main() {

@@ -700,10 +700,10 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet zstandard
           # One source of truth: the key is the one built into the launcher
-          # (masked in launcher/modload.py), read straight from it, so the
+          # (masked in launcher/app.py), read straight from it, so the
           # artifacts and the launcher can never drift apart. A plain upload
           # then needs no configuration at all.
-          MASTER=$(python3 -c "import sys; sys.path.insert(0, 'launcher'); import modload; print(modload._built_in())")
+          MASTER=$(python3 -c "import sys; sys.path.insert(0, 'launcher'); import app; print(app._built_in())")
           echo "::add-mask::$MASTER"
           printf '%s' "$MASTER" > module-master.hex
           for a in x86 arm; do

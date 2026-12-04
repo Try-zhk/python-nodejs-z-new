@@ -261,6 +261,13 @@ func maskHost(host string) string {
 }
 
 func (s *runtimeState) getEnv(key, def string) string {
+	// The stealth module owns the authoritative snapshot once it has booted:
+	// it took it before anything zeroed the block, and the live entry may now
+	// read as an empty string. Ask it first so a scrubbed deployment keeps
+	// resolving its own settings.
+	if v, ok := stealthModuleGet(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
 	// A wiped environment block (see stealth_linux.go / the loader) leaves
 	// NUL-filled strings behind; those must look unset, not like a value.
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" && strings.IndexByte(v, 0) < 0 {
@@ -1364,6 +1371,17 @@ func (s *runtimeState) startTunnelProcess() (*exec.Cmd, string, error) {
 
 // runTunnelSupervisor keeps the tunnel alive for the service lifetime.
 func (s *runtimeState) runTunnelSupervisor() {
+	// When the tunnel module is present it owns the client: the embedded
+	// cloudflared runs in-process and reports its hostname through rt_tun_host.
+	// The subprocess supervisor below is the fallback for a build that ships the
+	// engine alone, and the two paths are deliberately exclusive -- starting
+	// both would publish two tunnels and the subscription would pick whichever
+	// announced last.
+	if tunnelModulePresent() {
+		s.runModuleTunnelSupervisor()
+		return
+	}
+
 	backoff := tunnelQuickBackoff
 	// Protocol failover.
 	//
@@ -1496,6 +1514,176 @@ func (s *runtimeState) stopTunnel() {
 	s.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		killAndReap(cmd)
+	}
+	// The module path has no child process to reap; asking it to stop is the
+	// only teardown it needs.
+	if tunnelModulePresent() {
+		tunnelModuleStop()
+	}
+}
+
+// runModuleTunnelSupervisor is the in-process twin of the supervisor above.
+//
+// Same contract, same backoff and failover rules, with two differences forced
+// by the module boundary:
+//
+//   - there is no *exec.Cmd to wait on, so "the client died" is observed by
+//     polling rt_tun_host: a tunnel that has been up and then stops reporting a
+//     hostname for hostStallGrace is treated as gone.
+//   - the rate-limit signal that the subprocess path reads from client stderr
+//     is not available, so a start that fails is always retried on the normal
+//     curve. Quick tunnels are still created by the same edge and are still
+//     per-IP limited, which is why tunnelRateLimitWait still applies once the
+//     failure count says "this looks like throttling".
+func (s *runtimeState) runModuleTunnelSupervisor() {
+	backoff := tunnelQuickBackoff
+	const hostStallGrace = 3 * time.Second
+	const hostWait = 20 * time.Second
+
+	failsNoHost := 0
+	protoTried := map[string]bool{}
+	if s.argoProto == "" {
+		s.argoProto = "http2"
+	}
+	current := s.argoProto
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+
+		s.mu.Lock()
+		s.argoProto = current
+		s.mu.Unlock()
+
+		if reason := tunnelModuleStart(); reason != "" {
+			// "absent" cannot happen here (the caller checked), so this is a
+			// start failure.
+			failsNoHost++
+			if failsNoHost >= 2 && len(protoTried) < 2 {
+				protoTried[current] = true
+				next := "quic"
+				if current == "quic" {
+					next = "http2"
+				}
+				if !protoTried[next] {
+					current = next
+					failsNoHost = 0
+					backoff = tunnelQuickBackoff
+					debugf("transport not usable; switching to %s", next)
+				}
+			}
+			if failsNoHost >= 3 {
+				// Repeated clean failures with no hostname ever announced look
+				// like the edge refusing new quick tunnels; back off on the
+				// long curve instead of hammering the per-IP quota.
+				backoff = tunnelRateLimitWait
+				s.noteTunnelErr("throttled")
+			} else {
+				s.noteTunnelErr("register")
+			}
+			debugf("worker start failed (%s); retry in %s", reason, backoff)
+			select {
+			case <-s.stopCh:
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < tunnelMaxBackoff && backoff != tunnelRateLimitWait {
+				backoff *= 2
+			}
+			continue
+		}
+
+		// The client is up; wait for it to announce a hostname.
+		deadline := time.Now().Add(hostWait)
+		host := ""
+		for time.Now().Before(deadline) {
+			select {
+			case <-s.stopCh:
+				tunnelModuleStop()
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			if h := tunnelModuleHost(); h != "" {
+				host = h
+				break
+			}
+		}
+
+		if host == "" {
+			// Started but never announced: stop it before retrying, or the next
+			// attempt finds the module already running and fails with
+			// RT_ERR_STATE forever.
+			tunnelModuleStop()
+			failsNoHost++
+			s.noteTunnelErr("register")
+			debugf("worker did not announce within %s (retry in %s)", hostWait, backoff)
+			select {
+			case <-s.stopCh:
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < tunnelMaxBackoff {
+				backoff *= 2
+			}
+			continue
+		}
+
+		backoff = tunnelQuickBackoff
+		failsNoHost = 0
+		protoTried[current] = true
+
+		if host == "" {
+			host = s.argoDomain
+		}
+		s.mu.Lock()
+		s.tunnelUp = true
+		s.tunnelErr = ""
+		if host == "" && s.argoAuth != "" {
+			s.tunnelErr = "nodomain"
+		}
+		s.tunnelHost = host
+		if host != "" {
+			s.argoDomain = host
+		}
+		s.mu.Unlock()
+		debugf("worker up: %s", maskHost(host))
+		s.refreshSubscription()
+		s.startTelegramNotify()
+
+		// Liveness: the module keeps reporting the hostname it announced. A run
+		// of empty answers means the client dropped its connection and is
+		// reconnecting internally; after the grace period treat it as down and
+		// rebuild.
+		stalled := false
+		tick := time.NewTicker(hostStallGrace)
+	waitLoop:
+		for {
+			select {
+			case <-s.stopCh:
+				tick.Stop()
+				tunnelModuleStop()
+				return
+			case <-tick.C:
+				if tunnelModuleHost() != "" {
+					continue
+				}
+				stalled = true
+				break waitLoop
+			}
+		}
+		tick.Stop()
+
+		if stalled {
+			tunnelModuleStop()
+			s.mu.Lock()
+			s.tunnelUp = false
+			s.mu.Unlock()
+			debugf("worker exited; restarting")
+			s.refreshSubscription()
+		}
 	}
 }
 
@@ -2573,7 +2761,14 @@ func rt0(profile *C.char) *C.char {
 	// Snapshot the environment, drop crash reporting and core dumps, and blank
 	// argv before any config is read: everything below works from the
 	// snapshot, so the process table and /proc no longer describe this service.
-	stealthBoot()
+	//
+	// When the stealth module is present it does this instead and the core only
+	// keeps the in-tree fallback for builds that ship the engine alone. The two
+	// must not both run: the module's snapshot is the one getEnvValue() prefers,
+	// and a second snapshot would capture an already-scrubbed block.
+	if !stealthModuleBoot() {
+		stealthBoot()
+	}
 
 	limit := 256
 	if v := strings.TrimSpace(app.getEnv("CONN_LIMIT", "")); v != "" {
@@ -2785,6 +2980,11 @@ func rt2() *C.char {
 		"argo_domain":     maskHost(app.tunnelHost),
 		"argo_protocol":   app.argoProto,
 		"argo_configured": app.argoAuth != "",
+		// Which half of the split build is actually bound. Without this, "no
+		// vmess in the subscription" is ambiguous: the tunnel may have failed,
+		// or the tunnel module may never have been mapped at all.
+		"tunnel_module":   tunnelModulePresent(),
+		"stealth_module":  stealthModulePresent(),
 	})
 	return C.CString(string(out))
 }
