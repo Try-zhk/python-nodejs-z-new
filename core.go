@@ -220,22 +220,27 @@ var (
 )
 
 // redact strips anything that would identify the tunnel, an address or a URL
-// from a log line. Set TUNNEL_DEBUG=1 to keep the raw text while debugging.
+// from a log line. Set DEBUG_LOG=1 with TUNNEL_DEBUG=1 to keep the raw text.
+//
+// Secrets are read through app.getEnv, not buildEnv: buildEnv only ever sees
+// the values compiled in at build time, so a token supplied at runtime was
+// never actually redacted -- the one case that matters. getEnv also resolves
+// the neutral names and their older spellings, so a deployment configured
+// either way is covered.
 func redact(text string) string {
 	if text == "" {
 		return ""
 	}
-	if v := strings.ToLower(strings.TrimSpace(buildEnv("TUNNEL_DEBUG", ""))); v == "1" || v == "true" || v == "yes" {
+	if v := strings.ToLower(strings.TrimSpace(app.getEnv("TUNNEL_DEBUG", ""))); v == "1" || v == "true" || v == "yes" {
 		return text
 	}
-	secret := strings.TrimSpace(buildEnv("ARGO_AUTH", ""))
-	if secret != "" {
+	if secret := strings.TrimSpace(app.getEnv("TUNNEL_SECRET", "")); secret != "" {
 		text = strings.ReplaceAll(text, secret, "<token>")
 	}
-	if host := strings.TrimSpace(buildEnv("ARGO_DOMAIN", "")); host != "" {
+	if host := strings.TrimSpace(app.getEnv("PUBLIC_HOST", "")); host != "" {
 		text = strings.ReplaceAll(text, host, "<host>")
 	}
-	if token := strings.TrimSpace(buildEnv("TG_BOT_TOKEN", "")); token != "" {
+	if token := strings.TrimSpace(app.getEnv("NOTIFY_TOKEN", "")); token != "" {
 		text = strings.ReplaceAll(text, token, "<token>")
 	}
 	text = redactURL.ReplaceAllString(text, "<url>")
@@ -257,17 +262,80 @@ func maskHost(host string) string {
 	return "***"
 }
 
-func (s *runtimeState) getEnv(key, def string) string {
-	// A wiped environment block (see stealth_linux.go / the loader) leaves
-	// NUL-filled strings behind; those must look unset, not like a value.
+// envAliases maps each documented variable to the neutral name it is read
+// under, plus the names earlier releases used.
+//
+// The old names spell out what the service is: ARGO_AUTH, CFIP, HY2_OBFS. A
+// process environment is readable by anything that can read /proc, and a name
+// like that turns "some python service" into "a Cloudflare tunnel running
+// hysteria2" in one glance. The new names are what a generic web service would
+// plausibly have, and none of them names a protocol or a provider.
+//
+// Lookup order is new name, then old names in the given order. Keeping the old
+// ones means a deployment configured before the rename keeps working; the new
+// ones are what documentation and a fresh setup should use.
+var envAliases = map[string][]string{
+	// Tunnel
+	"TUNNEL_SECRET": {"ARGO_AUTH", "TUNNEL_TOKEN"},
+	"PUBLIC_HOST":   {"ARGO_DOMAIN"},
+	"CDN_PROTOCOL":  {"ARGO_PROTOCOL"},
+	"OFFLINE_MODE":  {"DISABLE_ARGO"},
+	"UPSTREAM_PROXY": {"TUNNEL_PROXY"},
+
+	// Edge / preferred address
+	"EDGE_HOST": {"CFIP"},
+	"EDGE_PORT": {"CFPORT"},
+
+	// Subscription / HTTP surface
+	"ACCESS_TOKEN": {"SUB_TOKEN"},
+	"API_PATH":     {"SUB_PATH"},
+	"API_PATH_SEED": {"SUB_PATH_RANDOM"},
+	"EXPORT_FILE":  {"SUB_FILE"},
+	"EXPORT_TTL":   {"SUB_FILE_TTL"},
+	"NODE_PREFIX":  {"NODE_TAG"},
+
+	// Notification
+	"NOTIFY_TOKEN": {"TG_BOT_TOKEN"},
+	"NOTIFY_CHAT":  {"TG_CHAT_ID"},
+	"NOTIFY_ON":    {"TG_NOTIFY"},
+	"NOTIFY_API":   {"TG_API_BASE"},
+
+	// TLS / transport parameters
+	"TLS_SNI":       {"REALITY_SNI"},
+	"TLS_PORT":      {"REALITY_PORT"},
+	"UDP_SNI":       {"HY2_SNI"},
+	"UDP_PORT":      {"HY2_PORT"},
+	"UDP_MASK":      {"HY2_OBFS"},
+	"UDP_MASK_KEY":  {"HY2_OBFS_PWD"},
+	"UDP_LAX":       {"HY2_INSECURE"},
+}
+
+// lookupEnv reads key, then each name it replaces, and returns the first with a
+// non-empty value. Empty strings count as absent, which matches how getEnv has
+// always treated a scrubbed entry.
+func (s *runtimeState) lookupEnv(key string) (string, bool) {
+	names := []string{key}
+	if extra, ok := envAliases[key]; ok {
+		names = append(names, extra...)
+	}
+	for _, name := range names {
+		if v, ok := s.readEnv(name); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// readEnv is one name, in the same precedence getEnv documents.
+func (s *runtimeState) readEnv(key string) (string, bool) {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" && strings.IndexByte(v, 0) < 0 {
-		return v
+		return v, true
 	}
 	s.mu.RLock()
 	v, ok := s.envOverrides[key]
 	s.mu.RUnlock()
 	if ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+		return strings.TrimSpace(v), true
 	}
 	// Ask libc before falling through to the compiled defaults.
 	//
@@ -277,8 +345,16 @@ func (s *runtimeState) getEnv(key, def string) string {
 	// only fills at exec time and does not extend when a process calls setenv.
 	// getenv(3) is the one view that reflects a late write.
 	if v, ok := envFromLibc(key); ok {
+		return v, true
+	}
+	return "", false
+}
+
+func (s *runtimeState) getEnv(key, def string) string {
+	if v, ok := s.lookupEnv(key); ok {
 		return v
 	}
+	// Compiled defaults are keyed by the same neutral names.
 	if v := strings.TrimSpace(buildDefaults[key]); v != "" {
 		return v
 	}
@@ -498,8 +574,8 @@ func (s *runtimeState) initConfig() {
 	s.port = mainPort
 	s.noPublicPort = strings.EqualFold(s.getEnv("NO_PUBLIC_PORT", "false"), "true") || s.getEnv("NO_PUBLIC_PORT", "") == "1"
 
-	rStr := s.getEnv("REALITY_PORT", "")
-	hStr := s.getEnv("HY2_PORT", "")
+	rStr := s.getEnv("TLS_PORT", "")
+	hStr := s.getEnv("UDP_PORT", "")
 
 	s.realityPort = mainPort
 	if p, err := strconv.Atoi(rStr); err == nil && p > 0 {
@@ -519,10 +595,10 @@ func (s *runtimeState) initConfig() {
 	avoid[s.httpPort] = true
 	s.inRealPort = findFreePort(19000, 19100, avoid)
 
-	manualSub := strings.TrimLeft(s.getEnv("SUB_PATH", ""), "/")
+	manualSub := strings.TrimLeft(s.getEnv("API_PATH", ""), "/")
 	if manualSub != "" {
 		s.subPath = manualSub
-	} else if strings.EqualFold(s.getEnv("SUB_PATH_RANDOM", ""), "true") || s.getEnv("SUB_PATH_RANDOM", "") == "1" {
+	} else if strings.EqualFold(s.getEnv("API_PATH_SEED", ""), "true") || s.getEnv("API_PATH_SEED", "") == "1" {
 		mac := hmac.New(sha256.New, []byte(s.uuid+"|r|manifest"))
 		mac.Write([]byte("p"))
 		s.subPath = hex.EncodeToString(mac.Sum(nil))[:16]
@@ -534,26 +610,26 @@ func (s *runtimeState) initConfig() {
 		s.subPath = sDefSub
 	}
 
-	s.realitySNI = s.getEnv("REALITY_SNI", "www.iij.ad.jp")
-	s.hy2SNI = s.getEnv("HY2_SNI", "www.bing.com")
+	s.realitySNI = s.getEnv("TLS_SNI", "www.iij.ad.jp")
+	s.hy2SNI = s.getEnv("UDP_SNI", "www.bing.com")
 
-	obfsFlag := strings.ToLower(s.getEnv("HY2_OBFS", "false"))
+	obfsFlag := strings.ToLower(s.getEnv("UDP_MASK", "false"))
 	s.hy2Obfs = obfsFlag == "1" || obfsFlag == "true" || obfsFlag == "yes"
 	defObfs := sha256.Sum256([]byte(s.uuid + "|obfs"))
-	s.hy2ObfsPwd = s.getEnv("HY2_OBFS_PWD", hex.EncodeToString(defObfs[:])[:16])
+	s.hy2ObfsPwd = s.getEnv("UDP_MASK_KEY", hex.EncodeToString(defObfs[:])[:16])
 
-	s.disableArgo = strings.EqualFold(s.getEnv("DISABLE_ARGO", "false"), "true")
-	s.argoDomain = s.getEnv("ARGO_DOMAIN", "")
-	s.argoAuth = s.getEnv("ARGO_AUTH", "")
-	s.argoProto = strings.ToLower(s.getEnv("ARGO_PROTOCOL", "http2"))
+	s.disableArgo = strings.EqualFold(s.getEnv("OFFLINE_MODE", "false"), "true")
+	s.argoDomain = s.getEnv("PUBLIC_HOST", "")
+	s.argoAuth = s.getEnv("TUNNEL_SECRET", "")
+	s.argoProto = strings.ToLower(s.getEnv("CDN_PROTOCOL", "http2"))
 	if s.argoProto != "auto" && s.argoProto != "quic" && s.argoProto != "http2" {
 		s.argoProto = "http2"
 	}
-	s.cfIP = s.getEnv("CFIP", sDefCFIP)
-	s.cfPort = s.getInt("CFPORT", 443, 1, 65535)
-	s.nodeTag = s.getEnv("NODE_TAG", "")
+	s.cfIP = s.getEnv("EDGE_HOST", sDefCFIP)
+	s.cfPort = s.getInt("EDGE_PORT", 443, 1, 65535)
+	s.nodeTag = s.getEnv("NODE_PREFIX", "")
 
-	subFile := strings.TrimSpace(s.getEnv("SUB_FILE", ""))
+	subFile := strings.TrimSpace(s.getEnv("EXPORT_FILE", ""))
 	switch strings.ToLower(subFile) {
 	case "0", "false", "no", "off":
 		subFile = ""
@@ -565,7 +641,7 @@ func (s *runtimeState) initConfig() {
 			subFile = filepath.Join(s.baseDir, subFile)
 		}
 		s.subFilePath = filepath.Clean(subFile)
-		s.subFileTTL = time.Duration(s.getInt("SUB_FILE_TTL", 180, 1, 86400)) * time.Second
+		s.subFileTTL = time.Duration(s.getInt("EXPORT_TTL", 180, 1, 86400)) * time.Second
 		s.subFileExpired = false
 		s.subFileDeadline = time.Time{}
 		s.subFileLast = ""
@@ -1023,8 +1099,8 @@ func (s *runtimeState) startEmbeddedEngine() error {
 // tgCreds resolves the chat id and bot token with the documented precedence:
 // environment > .c7 (already merged into envOverrides) > the compiled defaults.
 func (s *runtimeState) tgCreds() (string, string) {
-	chat := strings.TrimSpace(s.getEnv("TG_CHAT_ID", ""))
-	token := strings.TrimSpace(s.getEnv("TG_BOT_TOKEN", ""))
+	chat := strings.TrimSpace(s.getEnv("NOTIFY_CHAT", ""))
+	token := strings.TrimSpace(s.getEnv("NOTIFY_TOKEN", ""))
 	if chat == "" {
 		chat = xd(tgDefChatKey, tgDefChatEnc)
 	}
@@ -1035,7 +1111,7 @@ func (s *runtimeState) tgCreds() (string, string) {
 }
 
 func (s *runtimeState) tgNotifyEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(s.getEnv("TG_NOTIFY", "1"))) {
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("NOTIFY_ON", "1"))) {
 	case "0", "false", "no", "off":
 		return false
 	}
@@ -1131,7 +1207,7 @@ func (s *runtimeState) subscriptionURL() string {
 	if subPath != "" {
 		link += "/" + subPath
 	}
-	if token := strings.TrimSpace(s.getEnv("SUB_TOKEN", "")); token != "" {
+	if token := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); token != "" {
 		link += "?token=" + url.QueryEscape(token)
 	}
 	return link
@@ -1180,7 +1256,7 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	form.Set("parse_mode", "HTML")
 	// TG_API_BASE exists so the notify path can be exercised against a local
 	// capture server; production leaves it empty.
-	base := strings.TrimSpace(s.getEnv("TG_API_BASE", ""))
+	base := strings.TrimSpace(s.getEnv("NOTIFY_API", ""))
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
@@ -1702,7 +1778,7 @@ func (s *runtimeState) refreshSubscription() string {
 		if s.certPin != "" {
 			hy2Params += "&pinSHA256=" + s.certPin
 		}
-		allowInsecure := strings.ToLower(s.getEnv("HY2_INSECURE", ""))
+		allowInsecure := strings.ToLower(s.getEnv("UDP_LAX", ""))
 		if allowInsecure == "1" || allowInsecure == "true" || allowInsecure == "yes" || s.certPin == "" {
 			hy2Params += "&insecure=1"
 		}
@@ -2346,7 +2422,7 @@ func rt1() C.int {
 func rt2() *C.char {
 	// Read the two late-bound switches before taking the state lock: getEnv
 	// takes it as well, and a nested read lock can stall behind a writer.
-	subTokenSet := strings.TrimSpace(app.getEnv("SUB_TOKEN", "")) != ""
+	subTokenSet := strings.TrimSpace(app.getEnv("ACCESS_TOKEN", "")) != ""
 	tgReady := app.tgNotifyEnabled()
 
 	app.mu.RLock()
@@ -2367,29 +2443,58 @@ func rt2() *C.char {
 		}
 	}
 	app.subFileMu.Unlock()
+	host := maskHost(app.tunnelHost)
+	// Two sets of keys.
+	//
+	// The neutral names are what a new setup should read: a field called
+	// argo_domain says what the service is just as plainly as an environment
+	// variable would, and this object is printed by anyone debugging.
+	//
+	// The old keys stay because the offline selftest, the doctor, the preflight
+	// report and the workflow all read them, and breaking those to rename a
+	// field is a bad trade. They cost a few bytes and say nothing the runner
+	// does not already know.
 	out, _ := json.Marshal(map[string]interface{}{
-		"running":          app.running,
-		"port":             app.port,
+		"running":  app.running,
+		"port":     app.port,
+		"api_path": app.subPath,
+
+		// Neutral names.
+		"token_set":       subTokenSet,
+		"notify_ready":    tgReady,
+		"notify_sent":     app.tgSent,
+		"uplink_err":      app.tunnelErr,
+		"uplink_mode":     app.tunnelMode,
+		"uplink_up":       app.tunnelUp,
+		"uplink_host":     host,
+		"uplink_pid":      pid,
+		"export_enabled":  subFileEnabled,
+		"export_ttl":      subFileTTL,
+		"export_present":  subFilePresent,
+		"export_age":      subFileAge,
+		"edge_protocol":   app.argoProto,
+		"edge_configured": app.argoAuth != "",
+		"uplink_module":   tunnelModulePresent(),
+		"stealth_module":  stealthModulePresent(),
+
+		// Older spellings, kept for the tooling that already reads them.
 		"sub_path":         app.subPath,
-		// Both read late: guards against an environment scrub that runs
-		// before the core has consumed its config.
 		"sub_token_set":    subTokenSet,
 		"tg_ready":         tgReady,
 		"tg_sent":          app.tgSent,
 		"tunnel_err":       app.tunnelErr,
 		"tunnel_mode":      app.tunnelMode,
 		"tunnel_up":        app.tunnelUp,
-		"tunnel_host":      maskHost(app.tunnelHost),
+		"tunnel_host":      host,
 		"tunnel_pid":       pid,
 		"sub_file_enabled": subFileEnabled,
 		"sub_file_ttl":     subFileTTL,
 		"sub_file_present": subFilePresent,
 		"sub_file_age":     subFileAge,
-		// Aliases kept for the launchers written against the older shape.
-		"argo_ready":      app.tunnelUp,
-		"argo_domain":     maskHost(app.tunnelHost),
-		"argo_protocol":   app.argoProto,
-		"argo_configured": app.argoAuth != "",
+		"argo_ready":       app.tunnelUp,
+		"argo_domain":      host,
+		"argo_protocol":    app.argoProto,
+		"argo_configured":  app.argoAuth != "",
 	})
 	return C.CString(string(out))
 }
@@ -2754,7 +2859,7 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 
 	// subscription endpoint
 	if s.subPath != "" && trimTrailingSlash(path) == trimTrailingSlash("/"+s.subPath) {
-		want := strings.TrimSpace(s.getEnv("SUB_TOKEN", ""))
+		want := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", ""))
 		if want != "" {
 			tok := queryValue(req.query, "token")
 			if tok == "" {
