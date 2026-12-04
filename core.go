@@ -2158,6 +2158,14 @@ func rt0(profile *C.char) *C.char {
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
+	// The notify loop waits for a vmess node, so it starts here rather than at
+	// boot: the subscription is not built until the address probe below runs.
+	//
+	// This call used to live in the tunnel supervisor, which no longer exists.
+	// Without it the loop was never started and tg_sent stayed false forever,
+	// with tg_ready already true -- the credentials were fine, nothing was
+	// asking them to send.
+	app.startTelegramNotify()
 	go func() {
 		udp := app.checkUDPEgress()
 		ip := app.detectPublicIP()
