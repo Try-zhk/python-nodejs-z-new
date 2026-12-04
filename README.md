@@ -1,8 +1,11 @@
 # Runtime Edge Gateway (C-ABI Multi-Arch Edition)
 
-基于 Go 编译标准 C 动态库（`librt-x86.so` / `librt-arm.so`）的多协议单端口复用网关。核心调度、
-流量分发与前端伪装全部封装在原生动态库中，外层仅需极简启动器即可在 **Python** 或 **Node.js**
-容器里运行。
+多协议单端口复用网关。核心调度、流量分发与前端伪装封装在一个 Go 编出来的原生库里，
+外层的启动器只有一百多行：从 `edge-kit` 拉一个封装好的 `.bin`，在内存里解开，映射进
+**Python** 或 **Node.js** 进程。
+
+服务器上只有启动器和依赖声明两个文件，`.bin` 由启动器自己取；构建产物不在服务器上，
+也不在启动器认识的那个仓库里。
 
 ---
 
@@ -10,23 +13,30 @@
 
 这一节面向直接使用，默认值已经配好。通常只需要选架构、上传文件、启动；不需要先读后面的设计文档。
 
-### 1. 获取 `.so`
+### 1. 你不用拿产物
 
-**自动构建**：push 到 `main` 会触发 Actions，成功后更新 Release `latest`。
+启动器会自己拉。
+
+`app.py` / `index.js` 里只有**一个**外部地址，指向 `Try-zhk/edge-kit` 的
+`pykit/assets/lib/`。第一次启动时下载对应架构的 `cache-<arch>.bin`（约 7 MB），
+要隧道再下载 `fetch-<arch>.bin`（约 16 MB），之后复用本地副本。
+
+所以上传的东西只有启动器和依赖文件，见第 3 节。
+
+如果你要自己构建（改参数、换协议），走下面：
+
+**自动构建**：push 到 `main` 触发 Actions，成功后更新 Release `latest`。
 
 **手动构建**：
 
-1. 打开仓库的 **Actions** → **Build librt Dual-Arch** → **Run workflow**。
-2. 分支选 `main`；如果看不到输入框，刷新页面或重新进入 workflow（旧页面会缓存）。
-3. 按第 2 节填写参数，点 **Run workflow**。
-4. 等 **Publish Release** 变绿，到 **Releases → latest** 下载：
+1. **Actions** → **Build runtime** → **Run workflow**
+2. 分支选 `main`；看不到输入框就刷新页面
+3. 按第 2 节填参数，点 **Run workflow**
+4. 等 **Publish Release** 变绿
 
-| 机器架构 | 下载文件 |
-|---|---|
-| `x86_64` / `amd64` | `librt-x86.so` |
-| `aarch64` / `arm64` | `librt-arm.so` |
-
-用 `uname -m` 查看架构。两个文件都上传也可以，启动器会自动选择；文件名不要改。
+产物会出现在 Release 里，但**不要把它们上传到服务器**——它们应该待在
+`edge-kit`，由 `pykit assets sync` 同步进去，启动器只认识那一个地址。
+把产物直接放到服务器上，等于在服务器上留了两个来路不明的 `.bin`。
 
 ### 2. 手动构建参数怎么填
 
@@ -69,37 +79,56 @@
 
 ### 3. 部署和启动
 
-Release 里是两个 `.bin`：`cache-<arch>.bin` 是核心，`fetch-<arch>.bin` 是隧道模块（可选）。
-启动器从仓库拿。
+上传**两个文件**就够了。产物由启动器自己拉。
+
+```
+/home/container
+├── app.py              ← 启动器
+└── requirements.txt    ← 依赖
+```
 
 **Python**：
 
 ```bash
 mkdir -p lrt && cd lrt
-# 放入 launcher/app.py、requirements.txt，以及 cache-<arch>.bin
+# 放入 launcher/app.py 和 requirements.txt
 pip install -r requirements.txt
 SERVER_PORT=8080 python3 app.py
 ```
 
 `requirements.txt` 只有一条：`zstandard`。启动器要用它解开密封的模块，其余全是标准库。
 
+第一次启动时，`app.py` 会从 `edge-kit` 下载约 7 MB 的 `cache-<arch>.bin`，
+存成同目录下的文件，之后每次启动直接用它。看到 `Listening at` 就说明拉完了。
+
 **Node.js**：
 
 ```bash
 mkdir -p lrt && cd lrt
-# 放入 launcher/index.js、package.json，以及 cache-<arch>.bin
+# 放入 launcher/index.js 和 package.json
 npm install
 SERVER_PORT=8080 node index.js
 ```
 
 `package.json` 声明 `koffi`（加载 C ABI）和 `fzstd`（解压）。
 
-**隧道模块**：要 Argo 就把 `fetch-<arch>.bin` 放进同一目录；不要隧道就**不放**，
-启动器看到 `PYKIT_NO_EGRESS=1` 时连拉都不拉。
+**隧道模块**：默认会拉。不想要就在启动命令里加 `PYKIT_NO_EGRESS=1`，
+启动器连 `fetch-<arch>.bin` 都不下载。
 
-* 翼龙面板：上传启动器和两个 `.bin`，启动命令分别用 `python3 app.py` 或 `node index.js`；面板分配的端口会自动读取。
+**换了版本怎么办**：删掉目录里的 `cache-*.bin` / `fetch-*.bin`，重启即可，
+启动器会重新拉当前发布的那份。
+
+* 翼龙面板：只上传 `app.py` 和 `requirements.txt`，启动命令见下；面板分配的端口会自动读取。
 * 本地测试：`SERVER_PORT=8080` 只是示例，换成你的实际端口。
 * 运行时临时改配置直接设环境变量，名字见下面的《环境变量》；旧名字同样有效。
+
+**翼龙面板的启动命令**：
+
+```
+if [ -f requirements.txt ]; then pip install --disable-pip-version-check -U --prefix .local -r requirements.txt; fi && exec python3 -u app.py
+```
+
+这一行装依赖（`--prefix .local` 装进容器，不需要 root），然后启动。
 
 ### 4. 获取订阅并导入客户端
 
@@ -333,21 +362,29 @@ python3 app.py
 
 #### 3.1 核心库与隧道客户端
 
-两个产物都在 Release 里，都是密封过的随机字节，名字不带任何描述性信息：
+两个产物都是密封过的随机字节，名字不带任何描述性信息：
 
-| | Release 文件名 | 运行时 |
+| | 文件名 | 运行时 |
 |---|---|---|
 | 核心库 | `cache-x86.bin` / `cache-arm.bin` | 启动器按架构选，进程内解封后 `CDLL` / `koffi.load` 映射 |
 | 隧道模块 | `fetch-x86.bin` / `fetch-arm.bin` | 同一套封法；`PYKIT_NO_EGRESS=1` 时完全不拉取 |
 
+**启动器只认识一个外部地址**：`Try-zhk/edge-kit` 的 `pykit/assets/lib/`。
+产物存在那里，由 `pykit assets sync` 从构建仓库同步过去（带 sha256 校验）。
+启动器永远不会知道构建它的仓库叫什么——名字一旦写进启动器，那东西就是
+上传上去、谁都能 `strings` 的。
+
+> 早期版本让启动器直接去构建仓库的 Release 拉。那等于把门面拆掉直接指向本体：
+> 一份 `app.py` 就交代了这是什么、从哪来、什么时候构建的。现在不这么做了。
+
 实现要点：
 
-* 启动器按 `platform.machine()` / `process.arch` 选架构，找不到对应文件就用目录里最大的 `.so`；符号名和文件名在启动器里是运行时解码出来的字节，文件里没有 `rt_boot` 这种可 grep 的串。
-* 最终 `.so` 是 loader：core 先 `zstd -22 --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组。磁盘上没有 magic、没有长度字段、没有明文 key。首次调用时在内存里反序剥三层，zstd 流式展开，写进 seal 后的 memfd 再 `dlopen`。
+* 启动器按 `platform.machine()` / `process.arch` 选架构，找不到对应文件就用目录里最大的 `.bin`；符号名和文件名在启动器里是运行时解码出来的字节，文件里没有 `rt_boot` 这种可 grep 的串。
+* 两个 `.bin` 外面还各有两层封装。`pack3.py` 把 core 先 `zstd --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组；`seal_module.py` 再把整个 loader 用 zstd + ChaCha20-Poly1305 封一次。磁盘上没有 magic、没有长度字段、没有明文 key。首次调用时逐层剥开，zstd 流式展开，写进 seal 后的 memfd 再 `dlopen`。
 * 每个构建重建 master key、salt、三个 nonce、分片边界和顺序，全部以掩码字节编进 loader。`tools/pack3.py` 和 `tools/loader.c` 是同一份布局的两端，`tools/verify_pack.py` 在 CI 里独立解码并比对 sha256，解不回去就构建失败。
 * memfd 名从常见库名里随机挑一个，seal 后 `dlopen("/proc/self/fd/N")`，随后关闭 fd。
 * 解码前先过环境门禁：`TracerPid`、`PTRACE_TRACEME`、`/proc/self/maps` 里的注入模块、`LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG`、environ 里的注入标记。命中就整段不执行，只返回一句通用错误——观察者看到的只是一个“在本机初始化失败”的库。
-* 配置读完之后，`ARGO_*` / `SUB_*` / `TG_*` / `TUNNEL_*` 等值在 environ 块里原地清零，argv 也被抹掉，`/proc/self/cmdline` 只剩解释器。
+* 配置读完之后，`TUNNEL_SECRET` / `ACCESS_TOKEN` / `NOTIFY_TOKEN` / `PUBLIC_HOST` / `API_PATH` 的值在 environ 块里原地清零（旧名的同义变量也一起清），argv 也被抹掉，`/proc/self/cmdline` 只剩解释器。
 
 > **安全边界**：`/proc/<pid>/maps` 仍会显示 `memfd:` 类型，root 仍能读 `/proc/<pid>/mem`。这套东西的目标是让“翻目录、扫字符串、看进程表、拖进 IDA 看 imports 和常量”全部落空，不是防有 root 的平台管理员或专业逆向。
 
