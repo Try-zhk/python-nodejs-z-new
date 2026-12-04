@@ -48,12 +48,6 @@ static void drop_core_dumps(void) {
 	(void)setrlimit(RLIMIT_CORE, &rl);
 	(void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
-
-static void set_comm(const char *name) {
-	if (name != NULL && name[0] != '\0') {
-		(void)prctl(PR_SET_NAME, name, 0, 0, 0);
-	}
-}
 */
 import "C"
 
@@ -101,11 +95,24 @@ func stealthBoot() {
 	if strings.TrimSpace(os.Getenv("KSRT_HARDEN")) == "1" {
 		scrubArgv()
 	}
-	if name := strings.TrimSpace(os.Getenv("KS_PROC_NAME")); name != "" {
-		cs := C.CString(name)
-		C.set_comm(cs)
-		C.free(unsafe.Pointer(cs))
-	}
+	/*
+	 * Nothing here renames the process.
+	 *
+	 * An earlier version called prctl(PR_SET_NAME) with a Python C extension
+	 * name, so `ps -o comm` reported `_lz4.cpython-31` instead of `python3`.
+	 * That was a net loss. comm is 15 characters, the real extension name is
+	 * longer, and the result is truncated mid-word -- but the real problem is
+	 * not the truncation:
+	 *
+	 *   - comm and cmd disagree. `python3 -u app.py` next to a comm of
+	 *     `_lz4.cpython-31` is a contradiction no ordinary process has.
+	 *   - An operator who notices it has learned something no process name can
+	 *     argue with: someone in this process is deliberately hiding what it is.
+	 *   - A silent python3 is unremarkable. A python3 wearing a module name is
+	 *     the only thing worth looking at twice.
+	 *
+	 * The disguise is the conspicuous part. It is gone.
+	 */
 }
 
 // snapshotEnv copies the process environment into envOverrides so nothing later
