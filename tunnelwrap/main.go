@@ -14,10 +14,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"syscall"
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
+	"golang.org/x/sys/unix"
 
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
@@ -110,13 +110,16 @@ var (
 // The reader is drained forever by drain(): a pipe nobody reads fills after
 // 64 KiB and then blocks the writer, which would freeze the client rather than
 // merely log to it.
+//
+// A nil return means the redirect did not happen and the caller must assume
+// output still goes wherever the host put it. That is a degraded state, not an
+// error: losing the client would be worse than a noisy one.
 func redirectStdioToPipe() func() {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil
 	}
-	g_pipeR = r
-	go drain(r)
+	writeFd := int(w.Fd())
 
 	type saved struct {
 		fd  int
@@ -124,28 +127,39 @@ func redirectStdioToPipe() func() {
 	}
 	var kept []saved
 	for _, fd := range []int{1, 2} {
-		dup, derr := syscall.Dup(fd)
+		dup, derr := unix.Dup(fd)
 		if derr != nil {
 			continue
 		}
-		if serr := syscall.Dup2(int(w.Fd()), fd); serr != nil {
-			syscall.Close(dup)
+		if serr := unix.Dup2(writeFd, fd); serr != nil {
+			_ = unix.Close(dup)
 			continue
 		}
 		kept = append(kept, saved{fd: fd, dup: dup})
 	}
-	// The pipe's write end is duplicated onto 1 and 2; our own handle is no
-	// longer needed, and keeping it open would stop drain() from ever seeing
-	// EOF if the client closes both.
-	_ = w.Close()
 
+	// Give up cleanly when nothing could be redirected. Closing w here and
+	// returning nil would leave 1 and 2 untouched (fine) but also start a
+	// drain() with no writer, and the caller would think it was covered.
 	if len(kept) == 0 {
+		_ = w.Close()
+		_ = r.Close()
 		return nil
 	}
+
+	g_pipeR = r
+	go drain(r)
+
+	// Both descriptors now hold their own copy of the write end, so our handle
+	// is redundant. Closing it is what lets drain() see EOF if the client
+	// closes both -- which also means a leak of this fd would pin the pipe open
+	// forever, so it is closed on every path.
+	_ = w.Close()
+
 	return func() {
 		for _, s := range kept {
-			_ = syscall.Dup2(s.dup, s.fd)
-			_ = syscall.Close(s.dup)
+			_ = unix.Dup2(s.dup, s.fd)
+			_ = unix.Close(s.dup)
 		}
 	}
 }
