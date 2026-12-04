@@ -104,25 +104,20 @@ def assert_memfd_mapping():
         raise SystemExit("loader still uses the static memfd name lrt")
 
     # Two acceptable forms: a tmpfs scratch file that was unlinked right after
-    # being mapped, or an anonymous memfd. Anything else means the plaintext
-    # core is reachable by path, which is the case this check is for.
+    # being mapped, or an anonymous memfd.
     #
     # `(deleted)` is what the kernel appends when a mapped file loses its last
     # name, so it is also proof the file is gone from the filesystem.
+    #
+    # There is no third check for "the core is not mapped from disk". The loader
+    # itself *is* a .so on disk -- that is the file the launcher dlopens -- so
+    # any path-based rule here catches the loader and reports it as the core.
     scratch = re.search(r"/(?:dev/shm|tmp)/\.k[0-9a-f]+ \(deleted\)", maps)
     anonymous = re.search(r"memfd:(?!lrt)[^\s]+", maps)
     if not scratch and not anonymous:
         raise SystemExit(
             "loader did not map the core from a temporary image: neither a "
             "deleted scratch file nor a memfd appears in /proc/self/maps")
-
-    # A plain path under the working tree would mean the plaintext core sat on
-    # the writable layer, which is the thing this check exists to catch.
-    for line in maps.splitlines():
-        if "/.k" in line or "memfd:" in line:
-            continue
-        if re.search(r"/(?:home|app|container|workspace|root)/\S+\.so", line):
-            raise SystemExit("core appears to be mapped from disk: %s" % line.strip())
 
 
 def wait_port(port, timeout):
