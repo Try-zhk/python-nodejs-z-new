@@ -1,0 +1,18 @@
+# Python dependencies for the launcher.
+#
+# One entry. Everything else the launcher touches -- ctypes, hashlib, hmac,
+# urllib, struct -- is in the standard library, which is why this side runs on
+# any Python 3.9+ without a virtualenv.
+#
+# zstandard is the only third-party import and it is unavoidable: the sealed
+# modules are zstd-compressed, and the launcher has to inflate them before it
+# can map them. A pure-Python zstd would be far too slow to start a service
+# inside a container with a short health-check window.
+#
+# The upper bound is deliberate. zstandard has bumped its minimum Python twice
+# in the 0.2x line, and a launcher that silently stops installing on the
+# interpreter a panel ships is worse than one that asks for an upgrade.
+zstandard>=0.22,<0.26
+
+# Development only; the launcher does not import it.
+# pytest>=8
