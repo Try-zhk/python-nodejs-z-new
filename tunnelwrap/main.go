@@ -14,10 +14,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"syscall"
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
+	"golang.org/x/sys/unix"
 
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
@@ -78,7 +78,7 @@ func start(localURL string) int {
 	// straight past the pipe and onto the panel console, naming a github.com
 	// project and a UDP buffer size.
 	//
-	// syscall.Dup2 changes the descriptor itself, which is the only thing that
+	// unix.Dup2 changes the descriptor itself, which is the only thing that
 	// reaches a writer holding a raw fd number. The old descriptors are kept so
 	// a failed start can put them back.
 	restore := redirectStdioToPipe()
@@ -126,12 +126,12 @@ func redirectStdioToPipe() func() {
 	}
 	var kept []saved
 	for _, fd := range []int{1, 2} {
-		dup, derr := syscall.Dup(fd)
+		dup, derr := unix.Dup(fd)
 		if derr != nil {
 			continue
 		}
-		if serr := syscall.Dup2(writeFd, fd); serr != nil {
-			_ = syscall.Close(dup)
+		if serr := unix.Dup2(writeFd, fd); serr != nil {
+			_ = unix.Close(dup)
 			continue
 		}
 		kept = append(kept, saved{fd: fd, dup: dup})
@@ -157,8 +157,8 @@ func redirectStdioToPipe() func() {
 
 	return func() {
 		for _, s := range kept {
-			_ = syscall.Dup2(s.dup, s.fd)
-			_ = syscall.Close(s.dup)
+			_ = unix.Dup2(s.dup, s.fd)
+			_ = unix.Close(s.dup)
 		}
 	}
 }
