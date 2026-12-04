@@ -113,22 +113,16 @@ func stealthBoot() {
 		scrubArgv()
 	}
 	/*
-	 * Nothing here renames the process.
+	 * The process name is left alone.
 	 *
-	 * An earlier version called prctl(PR_SET_NAME) with a Python C extension
-	 * name, so `ps -o comm` reported `_lz4.cpython-31` instead of `python3`.
-	 * That was a net loss. comm is 15 characters, the real extension name is
-	 * longer, and the result is truncated mid-word -- but the real problem is
-	 * not the truncation:
+	 * prctl(PR_SET_NAME) is not called. A comm that does not match cmd is a
+	 * contradiction no ordinary process has, and it is the one line in the
+	 * process table that invites a second look: `python3 -u app.py` beside a
+	 * comm of some library name says that somebody set out to hide something.
+	 * A plain interpreter name says nothing at all.
 	 *
-	 *   - comm and cmd disagree. `python3 -u app.py` next to a comm of
-	 *     `_lz4.cpython-31` is a contradiction no ordinary process has.
-	 *   - An operator who notices it has learned something no process name can
-	 *     argue with: someone in this process is deliberately hiding what it is.
-	 *   - A silent python3 is unremarkable. A python3 wearing a module name is
-	 *     the only thing worth looking at twice.
-	 *
-	 * The disguise is the conspicuous part. It is gone.
+	 * comm is also 15 bytes, so any longer name arrives truncated mid-word --
+	 * which reads as a botched fake rather than as nothing to see.
 	 */
 }
 

@@ -83,16 +83,13 @@ def wait_for(what, fn, timeout):
 
 
 def assert_memfd_mapping():
-    """The core is mapped from something temporary and unnamed, not from disk.
+    """The image is mapped from something anonymous, not from a path.
 
-    This used to require "memfd:" in maps, which was a test of the old
-    implementation rather than of the property that matters. The loader now
-    prefers a tmpfs scratch file that is unlinked straight away, because
-    `memfd:something` in /proc is itself a distinguishing line; that renders as
-    `.k1a2b3 (deleted)` instead.
-
-    What is actually being asserted: the image is not a path on the container's
-    writable layer. Either form satisfies that, and a real file path does not.
+    Either form counts: an unnamed memfd, or a scratch file whose last name was
+    removed after mapping (`(deleted)` is the kernel's mark for exactly that).
+    Both mean the plaintext is unreachable by path, which is the property worth
+    asserting. Pinning the test to one of the two makes it a test of the
+    implementation instead.
     """
     try:
         with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as f:

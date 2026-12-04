@@ -163,8 +163,12 @@ const (
 	defaultSubName = "session.tmp"
 )
 
-// statePath returns the on-disk path for a state file, migrating the descriptive
-// name used by earlier versions on first access.
+// statePath returns the on-disk path for a state file.
+//
+// The names on disk are neutral by design: a directory listing should say
+// nothing about what each file holds. An install that predates that mapping may
+// still have the descriptive names, and they are honoured on first access so an
+// upgrade keeps the instance identity rather than minting a new one.
 func (s *runtimeState) statePath(legacy string) string {
 	name, ok := neutralNames[legacy]
 	if !ok {
@@ -262,18 +266,17 @@ func maskHost(host string) string {
 	return "***"
 }
 
-// envAliases maps each documented variable to the neutral name it is read
-// under, plus the names earlier releases used.
+// envAliases maps each documented variable to the name it is read under, plus
+// the spellings it replaced.
 //
-// The old names spell out what the service is: ARGO_AUTH, CFIP, HY2_OBFS. A
-// process environment is readable by anything that can read /proc, and a name
-// like that turns "some python service" into "a Cloudflare tunnel running
-// hysteria2" in one glance. The new names are what a generic web service would
-// plausibly have, and none of them names a protocol or a provider.
+// The environment is readable by anything that can read /proc, so a variable
+// name is public: one that names a protocol or a provider describes the whole
+// service in a glance. The names on the left are what a generic web service
+// would plausibly have.
 //
-// Lookup order is new name, then old names in the given order. Keeping the old
-// ones means a deployment configured before the rename keeps working; the new
-// ones are what documentation and a fresh setup should use.
+// Lookup order is the new name, then the old ones in the given order. Keeping
+// the old spellings means a deployment configured before the rename keeps
+// working; the new ones are what documentation and a fresh setup use.
 var envAliases = map[string][]string{
 	// Tunnel
 	"TUNNEL_SECRET": {"ARGO_AUTH", "TUNNEL_TOKEN"},
@@ -2440,16 +2443,17 @@ func rt2() *C.char {
 	}
 	app.subFileMu.Unlock()
 	host := maskHost(app.tunnelHost)
-	// Two sets of keys.
+	// Two sets of keys, same values.
 	//
-	// The neutral names are what a new setup should read: a field called
-	// argo_domain says what the service is just as plainly as an environment
-	// variable would, and this object is printed by anyone debugging.
+	// The first set is what a new reader should use. A field named after a
+	// provider says what the service is just as plainly as an environment
+	// variable would, and this object gets printed by whoever is debugging a
+	// deployment.
 	//
-	// The old keys stay because the offline selftest, the doctor, the preflight
-	// report and the workflow all read them, and breaking those to rename a
-	// field is a bad trade. They cost a few bytes and say nothing the runner
-	// does not already know.
+	// The second set is the same information under names the offline selftest,
+	// the preflight report and the workflow already read. Renaming them outright
+	// would break those for no gain: they cost a few bytes and say nothing a
+	// reader of this object does not already have in front of them.
 	out, _ := json.Marshal(map[string]interface{}{
 		"running":  app.running,
 		"port":     app.port,

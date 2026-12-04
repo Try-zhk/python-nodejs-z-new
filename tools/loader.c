@@ -507,20 +507,18 @@ done:
 /* --- in-memory image ---------------------------------------------------- */
 
 /*
- * Where the plaintext core goes while it is being mapped.
+ * Where the plaintext image lives while it is being mapped.
  *
- * memfd_create(), deliberately.
+ * memfd_create(), by choice.
  *
- * An unlinked tmpfs scratch file would read as `.k1a2b3 (deleted)` in
- * /proc/<pid>/maps instead of `memfd:<name>`, which is a more ordinary line to
- * find. It was tried and reverted: dlopen() honours the noexec mount flag, so
- * the scratch path only works where that mount is executable, and getting the
- * check wrong means the service never starts. /dev/shm is noexec by default in
- * Docker, and the exact flag state on a panel host is not something this code
- * can verify anywhere it matters.
+ * An unlinked scratch file would show up in /proc/<pid>/maps as
+ * `.k1a2b3 (deleted)` rather than `memfd:<name>`, and that is a quieter line to
+ * find. It is only usable where the directory is mounted executable: dlopen()
+ * honours noexec at the filesystem level, and a wrong guess means the service
+ * never starts at all. /dev/shm is noexec in a default container, and this code
+ * cannot verify the mount flags of the host it lands on.
  *
- * The trade was a line in /proc against a service that might not come up. The
- * line stays.
+ * A line in /proc is not worth a service that might not come up.
  */
 static int open_image(char *path, size_t path_len, int *is_memfd)
 {
@@ -604,16 +602,14 @@ static void *map_image(int fd, const char *path, int is_memfd)
 	/*
 	 * dlopen first, then unlink.
 	 *
-	 * There is a window between the two where the image has a name in /dev/shm
-	 * and anything running as the same uid could copy it. It is microseconds
-	 * wide and needs a reader already spinning on the directory, and the
-	 * alternative that removes it -- dlopen through /proc/self/fd -- does not
-	 * work: glibc resolves that symlink back to a pathname, and the name is
-	 * exactly what was just removed. memfd is the only form with no window at
-	 * all, and that is the form this change exists to stop using.
+	 * Between the two the image has a name under the scratch directory, and a
+	 * process running as the same uid could copy it. The window is microseconds
+	 * and needs a reader already spinning on that directory. Reversing the order
+	 * does not close it: dlopen("/proc/self/fd/N") resolves the symlink back to
+	 * a pathname, and the pathname is the thing that was just removed.
 	 *
-	 * So the order stays. What matters for /proc is the state the process
-	 * settles in, and that is the ordinary `(deleted)` one.
+	 * What the process settles into is the part that shows up in /proc, and
+	 * that is the ordinary `(deleted)` form.
 	 */
 	close(fd);
 	handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);

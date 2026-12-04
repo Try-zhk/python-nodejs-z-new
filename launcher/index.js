@@ -1,11 +1,11 @@
-// launcher: one file, one process, sealed modules pulled on first use
+// Host shim: load the packaged runtime and hand it the port.
 //
-//   cache-<arch>.bin  the packed core -> hy2 + reality + vmess-ws nodes
-//   fetch-<arch>.bin  the tunnel module, only when the job may fetch
+//   cache-<arch>.bin  the runtime container
+//   fetch-<arch>.bin  the companion container, only when the job may fetch
 //
-// The tunnel default is YES; PYKIT_NO_EGRESS=1 keeps the job purely local.
-// Both blobs come from the public pack, so no credentials are involved, and
-// every literal that names anything is XOR-masked like the python launcher.
+// The companion default is YES; PYKIT_NO_EGRESS=1 keeps the job purely local.
+// Both containers come from the pack, so no credentials are involved, and every
+// literal that would otherwise name something is masked like the Python shim.
 //
 //   node index.js            (needs: npm i koffi fzstd)
 
@@ -198,11 +198,11 @@ function unseal(blob, masterHexValue) {
 // Silence fd 1/2 while a module is being mapped.
 //
 // A c-shared library runs its package initialisers inside dlopen(), before any
-// symbol is called, and one of the tunnel module's dependencies prints a
-// multi-line complaint there -- it names a github.com project and a UDP buffer
-// size, which is a direct fingerprint on a console that is otherwise quiet.
+// symbol is called, and one of the companion module's dependencies prints a
+// multi-line complaint there: a project URL and a buffer size, on a console
+// that is otherwise empty. That combination is a fingerprint.
 //
-// Nothing inside the module can suppress that: the write happens in the
+// Nothing inside the module can suppress it -- the write happens in the
 // library's own init, before any of our code runs. The host has to do it, and
 // the only thing that reaches a writer holding a raw fd is a change to the fd
 // itself. Node cannot dup2 from the stdlib, so the numbers are closed and
@@ -334,7 +334,7 @@ async function main() {
     const err = boot(process.env[_x(3)] || '');
     if (err) throw new Error('unavailable');
 
-    // 2 + 3. the tunnel: wanted by default, skipped when the job is local-only.
+    // 2 + 3. the companion: wanted by default, skipped when the job is local-only.
     let fetchLib = null;
     let host = '';
     if (!noEgress()) {

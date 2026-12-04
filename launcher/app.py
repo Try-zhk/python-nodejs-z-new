@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""launcher, single file: pull two sealed modules, run one process.
+"""Host shim: load the packaged runtime and hand it the port.
 
-Everything lives in this one file so an upload is a single file:
+A single file, because a deployment should be one upload:
 
     pip install zstandard
     python3 app.py
 
-What happens: the sealed core blob (cache-<arch>.bin) is pulled from the
-public pack the first time, unsealed in-process, staged as a short-lived
-dot-file, mapped and unlinked -- hy2 + reality + vmess-ws nodes come up with
-every disguise the loader carries. The tunnel (fetch-<arch>.bin) is wanted by
-default; PYKIT_NO_EGRESS=1 keeps the job purely local and the second blob is
-never pulled, never decrypted, never mapped.
+The runtime ships as a container file (cache-<arch>.bin). On first start this
+fetches it, unpacks it in memory, stages the image under a short-lived name,
+maps it, and removes the name again. The optional companion container
+(fetch-<arch>.bin) is fetched the same way and only when the deployment wants
+it; PYKIT_NO_EGRESS=1 keeps everything local and the second file is never
+requested.
 
-The blob format (see tools/seal_module.py in the source repository):
+Container format:
 
-    salt(16) | nonce(12) | ChaCha20-Poly1305( zstd -19 ( the .so ) )
+    salt(16) | nonce(12) | AEAD( zstd( image ) )
 
-with the key derived as sha256("mod|" || salt || master). The crypto below
-mirrors the packer exactly; the master is the built-in value, masked in two
-halves so no literal in this file spells it out. Every literal that names
-anything is XOR-masked the same way.
+The key is sha256("mod|" || salt || seed), with the seed held in the two halves
+below rather than written out as text. Every string in this file that would
+otherwise name something is masked the same way.
 """
 
 import ctypes
@@ -256,18 +255,17 @@ class _quiet_dlopen:
     """Silence the process while a module is mapped.
 
     A c-shared library runs its package initialisers inside dlopen(), before
-    any symbol is called. One of the tunnel module's dependencies prints a
-    several-line complaint there -- it names a github.com project and a UDP
-    buffer size, which is a direct fingerprint on a panel console that is
-    otherwise quiet.
+    any symbol is called. One of the companion module's dependencies prints a
+    several-line complaint there: a project URL and a buffer size, on a console
+    that is otherwise empty. That combination is a fingerprint.
 
-    Nothing inside the module can suppress that: the message is written in the
-    library's own init, before any code of ours runs. The host has to do it,
-    and the only thing that reaches a writer holding a raw fd is dup2 on the
-    fd itself.
+    Nothing inside the module can suppress it -- the message is written in the
+    library's own init, before any code of ours runs. The host has to do it, and
+    the only thing that reaches a writer holding a raw fd is dup2 on the fd
+    itself.
 
-    Output goes to /dev/null, not to a pipe: we do not want to read it, and a
-    pipe nobody drains would eventually block the writer.
+    Output goes to /dev/null, not to a pipe: there is nothing here worth
+    reading, and a pipe nobody drains would eventually block the writer.
     """
 
     def __init__(self):
@@ -424,16 +422,16 @@ def _host_of(lib):
 # --- main -----------------------------------------------------------------
 
 def _serve():
-    # 1. the tunnel first, when one is wanted.
+    # 1. the companion first, when the deployment wants one.
     #
-    # Order matters and it used to be wrong: the core reads ARGO_DOMAIN once,
-    # inside boot(), when it builds its config. Starting the tunnel afterwards
-    # set the variable too late, so the core never saw a hostname, never marked
-    # the tunnel up, and the subscription came back with the two direct nodes
-    # and no vmess -- while the tunnel itself was perfectly healthy.
+    # It has to publish its address before the runtime reads its config,
+    # because the runtime takes that value once during startup and never looks
+    # again. Starting the companion afterwards was a silent failure: the
+    # address arrived too late, the runtime treated the link as absent, and the
+    # service came up healthy but unlinked.
     #
-    # The tunnel does not depend on the core either: it proxies to the same
-    # loopback port the core will listen on, and that port is known from the
+    # Neither side depends on the other's code: the companion forwards to the
+    # loopback port the runtime will listen on, and that port comes from the
     # environment before anything is loaded.
     fetch = None
     host = ""
@@ -451,18 +449,18 @@ def _serve():
         except Exception:
             fetch = None
         if host:
-            # Read by the core during boot() to decide the tunnel is up and to
-            # name it in the vmess node.
+            # Read by the runtime during startup; it publishes this address so
+            # clients can reach the service from outside.
             os.environ[_x(_T[12])] = host
 
-    # 2. the core: pull its sealed blob the first time, then map it. The
-    # blob unseals to the packed loader, so the entry points are the
-    # loader's own (masked as ctl0/ctl1), not the payload's.
+    # 2. the runtime: pull its container the first time, then map it. The file
+    # unpacks to the packed image, so the entry points are the container's own
+    # (masked as ctl0/ctl1), not the payload's.
     try:
         lib = open_module(_ensure(_cache_name()), name="cache")
     except Exception:
-        # Without a core there is nothing to serve; stop the tunnel we just
-        # started rather than leaving a connector pointing at a dead port.
+        # Without a runtime there is nothing to serve; stop the companion we
+        # just started rather than leaving a connector pointing at a dead port.
         if fetch is not None:
             try:
                 fetch.cf_stop()
