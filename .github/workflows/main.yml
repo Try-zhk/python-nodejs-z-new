@@ -819,3 +819,20 @@ jobs:
             artifacts/fetch-x86.bin artifacts/fetch-arm.bin \
             --title "runtime latest" \
             --notes "cache-x86 / cache-arm (加载器) + fetch-x86 / fetch-arm (隧道模块), 全部密封。"
+
+      # The launcher only ever names the pack repository, never this one, so the
+      # artifacts have to end up there. Doing it here rather than by hand means a
+      # release is complete when the run is green -- there is no second step to
+      # forget, and no window where the pack points at digests that no longer
+      # match what was just built.
+      - name: Publish to the pack repository
+        env:
+          EDGE_TOKEN: ${{ secrets.EDGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EDGE_TOKEN:-}" ]; then
+            echo "EDGE_TOKEN is not configured; skipping the pack update"
+            echo "The release is complete, but a launcher will keep fetching the previous pack."
+            exit 0
+          fi
+          python3 tools/publish_pack.py --src artifacts
