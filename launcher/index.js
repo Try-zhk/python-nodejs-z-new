@@ -3,7 +3,13 @@
 //   cache-<arch>.bin  the runtime container
 //   fetch-<arch>.bin  the companion container, only when the job may fetch
 //
-// The companion default is YES; PYKIT_NO_EGRESS=1 keeps the job purely local.
+// Settings, all optional:
+//
+//   PORT       port to listen on              (or SERVER_PORT; default 3000)
+//   HOST_IP    address to publish             (detected when unset)
+//   TUNNEL     "on" (default) or "off"; off never fetches the companion file
+//   DATA_DIR   where fetched files are kept   (default: next to this file)
+//
 // Both containers come from the pack, so no credentials are involved, and every
 // literal that would otherwise name something is masked like the Python shim.
 //
@@ -268,15 +274,54 @@ function tag() {
 function cacheName() { return _x(5) + tag() + _x(7); }
 function fetchName() { return _x(6) + tag() + _x(7); }
 
+// Settings, all optional:
+//
+//   PORT       port to listen on              (or SERVER_PORT; default 3000)
+//   HOST_IP    address to publish             (detected when unset)
+//   TUNNEL     "on" (default) or "off"; off never fetches the companion file
+//   DATA_DIR   where fetched files are kept   (default: next to this file)
+
+function dataDir() {
+    const raw = (process.env.DATA_DIR || '').trim();
+    if (!raw) return __dirname;
+    const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.accessSync(dir, fs.constants.W_OK);
+        return dir;
+    } catch (err) {
+        return __dirname;
+    }
+}
+
 function noEgress() {
-    const v = (process.env[_x(4)] || '').trim().toLowerCase();
-    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+    const v = (process.env.TUNNEL || '').trim().toLowerCase();
+    if (v) return v === 'off' || v === 'no' || v === '0'
+        || v === 'false' || v === 'local' || v === 'none';
+    const legacy = (process.env[_x(4)] || '').trim().toLowerCase();
+    if (legacy === '1' || legacy === 'true' || legacy === 'yes' || legacy === 'on') {
+        return true;
+    }
+    const offline = (process.env.OFFLINE_MODE || '').trim().toLowerCase();
+    return offline === '1' || offline === 'true' || offline === 'yes' || offline === 'on';
+}
+
+function hostIp() {
+    for (const name of ['HOST_IP', 'SERVER_IP', 'P_SERVER_IP']) {
+        const v = (process.env[name] || '').trim();
+        if (v) return v;
+    }
+    return '';
 }
 
 function port() {
-    const v = process.env.SERVER_PORT || process.env.PORT || '3000';
-    const n = parseInt(String(v).split(',')[0].trim(), 10);
-    return Number.isFinite(n) && n > 0 ? n : 3000;
+    for (const name of ['PORT', 'SERVER_PORT', 'P_SERVER_PORT']) {
+        const v = (process.env[name] || '').trim();
+        if (!v) continue;
+        const n = parseInt(v.split(',')[0].trim(), 10);
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 3000;
 }
 
 function packUrl(name) {
@@ -294,7 +339,8 @@ async function download(url) {
 }
 
 function ensure(name) {
-    const dest = path.join(__dirname, name);
+    const base = dataDir();
+    const dest = path.join(base, name);
     if (fs.existsSync(dest)) return Promise.resolve(dest);
     return download(packUrl(name)).then((blob) => {
         const want = (process.env[_x(11)] || '').trim().toLowerCase();
@@ -349,8 +395,13 @@ async function main() {
         } catch (e) {
             fetchLib = null;
         }
-        if (host) process.env[_x(10)] = host;
     }
+    // HOST_IP wins when set: a deployment that knows its public address does
+    // not need to wait for anything to learn it, and one behind a NAT the
+    // companion cannot see needs the manual value to work at all.
+    const pinned = hostIp();
+    if (pinned) host = pinned;
+    if (host) process.env[_x(10)] = host;
 
     let down = false;
     const stop = () => {

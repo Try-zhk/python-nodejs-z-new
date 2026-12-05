@@ -7,12 +7,16 @@ A single file, because a deployment should be one upload:
     pip install zstandard
     python3 app.py
 
+Settings, all optional:
+
+    PORT       port to listen on              (or SERVER_PORT; default 3000)
+    HOST_IP    address to publish             (detected when unset)
+    TUNNEL     "on" (default) or "off"; off never fetches the companion file
+    DATA_DIR   where fetched files are kept   (default: next to this file)
+
 The runtime ships as a container file (cache-<arch>.bin). On first start this
 fetches it, unpacks it in memory, stages the image under a short-lived name,
-maps it, and removes the name again. The optional companion container
-(fetch-<arch>.bin) is fetched the same way and only when the deployment wants
-it; PYKIT_NO_EGRESS=1 keeps everything local and the second file is never
-requested.
+maps it, and removes the name again.
 
 Container format:
 
@@ -64,7 +68,6 @@ _B = os.path.dirname(os.path.abspath(__file__))
 _SALT, _NONCE, _TAG = 16, 12, 16
 _LABEL = b"mod|"
 _MAX_PLAIN = 256 << 20
-
 # The build key, masked in two halves with different keys so no literal in
 # this file spells it out. The environment and a module-master.hex file
 # still win when present, but a plain upload just works.
@@ -105,17 +108,62 @@ def _fetch_name():
     return _x(_T[8]) + _tag() + _x(_T[9])
 
 
+# --- the four settings a deployment may want to change ---------------------
+#
+# Everything else is decided here and does not need a variable: which pack, how
+# to verify it, what the entry points are called. These four are the ones that
+# differ between one host and the next.
+#
+#   PORT       the port to listen on; a panel usually injects it
+#   HOST_IP    the address clients should be told; detected when unset
+#   TUNNEL     "on" (default) or "off" -- off never fetches the companion file
+#   DATA_DIR   where the fetched files are kept; defaults to next to this file
+#
+# PORT is read as SERVER_PORT too, and TUNNEL as OFFLINE_MODE / PYKIT_NO_EGRESS,
+# so a deployment configured before these names existed keeps working.
+
+def _data_dir():
+    """Where fetched files land. Created if missing."""
+    path = os.environ.get("DATA_DIR", "").strip()
+    if not path:
+        return _B
+    path = os.path.abspath(os.path.expanduser(path))
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return _B
+    return path if os.access(path, os.W_OK) else _B
+
+
 def _no_egress():
-    v = os.environ.get(_x(_T[6]), "").strip().lower()
-    return v in _TRUTHY
+    """True when the deployment does not want the companion module at all."""
+    v = os.environ.get("TUNNEL", "").strip().lower()
+    if v:
+        return v in {"off", "no", "0", "false", "local", "none"}
+    if os.environ.get(_x(_T[6]), "").strip().lower() in _TRUTHY:
+        return True
+    return os.environ.get("OFFLINE_MODE", "").strip().lower() in _TRUTHY
+
+
+def _host_ip():
+    """The address to publish. Blank means the runtime works it out itself."""
+    for name in ("HOST_IP", "SERVER_IP", "P_SERVER_IP"):
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+    return ""
 
 
 def _port():
-    v = os.environ.get("SERVER_PORT", os.environ.get("PORT", "3000"))
-    try:
-        return int(str(v).split(",")[0].strip() or 3000)
-    except ValueError:
-        return 3000
+    for name in ("PORT", "SERVER_PORT", "P_SERVER_PORT"):
+        v = os.environ.get(name, "").strip()
+        if not v:
+            continue
+        try:
+            return int(v.split(",")[0].strip())
+        except ValueError:
+            continue
+    return 3000
 
 
 # --- ChaCha20 (RFC 8439), mirrors the packer line for line ----------------
@@ -377,12 +425,13 @@ def _pack_url(name):
 
 
 def _ensure(name):
-    """A sealed module on disk, pulling it on first use.
+    """A container file on disk, pulling it on first use.
 
     Digest first, atomic replace second: a wrong or partial download never
     lands under its real name.
     """
-    dest = os.path.join(_B, name)
+    base = _data_dir()
+    dest = os.path.join(base, name)
     if os.path.isfile(dest):
         return dest
     url = _pack_url(name)
@@ -396,7 +445,7 @@ def _ensure(name):
     want = os.environ.get(_x(_T[13]), "").strip().lower()
     if want and hashlib.sha256(blob).hexdigest() != want:
         raise OSError("digest")
-    fd, tmp = tempfile.mkstemp(dir=_B)
+    fd, tmp = tempfile.mkstemp(dir=base)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(blob)
@@ -448,10 +497,17 @@ def _serve():
                 host = _host_of(fetch)
         except Exception:
             fetch = None
-        if host:
-            # Read by the runtime during startup; it publishes this address so
-            # clients can reach the service from outside.
-            os.environ[_x(_T[12])] = host
+
+    # HOST_IP wins when it is set: a deployment that already knows its public
+    # address does not need to wait on anything to learn it, and one behind a
+    # NAT that the companion cannot see needs the manual value to work at all.
+    pinned = _host_ip()
+    if pinned:
+        host = pinned
+    if host:
+        # Read by the runtime during startup; it publishes this address so
+        # clients can reach the service from outside.
+        os.environ[_x(_T[12])] = host
 
     # 2. the runtime: pull its container the first time, then map it. The file
     # unpacks to the packed image, so the entry points are the container's own
