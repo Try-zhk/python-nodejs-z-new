@@ -1659,6 +1659,27 @@ func (s *runtimeState) tagName(proto, asTag string) string {
 }
 
 func (s *runtimeState) refreshSubscription() string {
+	// Pick up an address the host published after startup.
+	//
+	// The host no longer blocks its start waiting for the connector: it gives
+	// it a few seconds and then boots with the direct entries. A connector that
+	// reaches an edge afterwards writes its hostname into the environment, and
+	// this is where that arrives -- on the next refresh, which the background
+	// loop runs every few minutes.
+	//
+	// Read through getEnv, which sees a late write (getenv(3) reflects setenv
+	// even though the Go runtime's copy of the environment does not).
+	if fresh := strings.TrimSpace(s.getEnv("PUBLIC_HOST", "")); fresh != "" {
+		s.mu.Lock()
+		if s.argoDomain != fresh {
+			s.argoDomain = fresh
+			s.tunnelUp = !s.disableArgo
+			s.tunnelHost = fresh
+			s.tunnelErr = ""
+		}
+		s.mu.Unlock()
+	}
+
 	// One lock, complete snapshot. s.cfIP / s.cfPort were read further down
 	// without the lock while the refresh goroutine writes serverIP and udpOK,
 	// which is a data race `go test -race` flags.
@@ -2341,8 +2362,23 @@ func rt0(profile *C.char) *C.char {
 		app.mu.Unlock()
 		app.refreshSubscription()
 
-		ticker := time.NewTicker(10 * time.Minute)
+		// The first few minutes are watched closely, then the interval settles.
+		//
+		// A connector that was not ready when the runtime started publishes its
+		// address a few seconds later, and until then the subscription is
+		// missing its relayed entry. Ten minutes of that is ten minutes of a
+		// deployment that looks broken, so the early ticks are short. Once the
+		// link is up -- or has had long enough that it is not coming -- polling
+		// that hard is just noise.
+		const (
+			warmTicks    = 30
+			warmInterval = 10 * time.Second
+			idleInterval = 10 * time.Minute
+		)
+		interval := warmInterval
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		ticks := 0
 		for {
 			select {
 			case <-stopCh:
@@ -2355,8 +2391,15 @@ func rt0(profile *C.char) *C.char {
 				if newIP != "" && newIP != "127.0.0.1" {
 					app.serverIP = newIP
 				}
+				settled := app.tunnelUp || app.disableArgo
 				app.mu.Unlock()
 				app.refreshSubscription()
+
+				ticks++
+				if (settled || ticks >= warmTicks) && interval != idleInterval {
+					interval = idleInterval
+					ticker.Reset(interval)
+				}
 			}
 		}
 	}()

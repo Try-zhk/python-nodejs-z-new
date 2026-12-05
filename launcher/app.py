@@ -134,6 +134,8 @@ _TRUTHY = {"1", "true", "yes", "on"}
 _B = os.path.dirname(os.path.abspath(__file__))
 
 _SALT, _NONCE, _TAG = 16, 12, 16
+# How long to wait for the companion's address before starting without it.
+_LINK_WAIT = 8.0
 _LABEL = b"mod|"
 _MAX_PLAIN = 256 << 20
 # The build key, masked in two halves with different keys so no literal in
@@ -627,15 +629,22 @@ def _discard(name):
             pass
 
 
-def _host_of(lib):
-    """Poll the fetch module for the hostname it obtained."""
+def _host_of(lib, wait=8.0):
+    """Poll the fetch module for the hostname it obtained.
+
+    Bounded on purpose: this runs before the runtime starts, so every second
+    spent here is a second the service is not listening. A connector that has
+    not reached an edge by now may yet do so, and it keeps trying in the
+    background; the address it eventually publishes is read by the runtime on
+    its next refresh.
+    """
     lib.cf_host.restype = ctypes.c_char_p
-    deadline = time.time() + 45
+    deadline = time.time() + max(0.0, wait)
     while time.time() < deadline:
         got = lib.cf_host()
         if got:
             return got.decode("utf-8", "replace")
-        time.sleep(1.0)
+        time.sleep(0.25)
     return ""
 
 # --- main -----------------------------------------------------------------
@@ -643,24 +652,21 @@ def _host_of(lib):
 def _serve():
     # 1. the companion first, when the deployment wants one.
     #
-    # It has to publish its address before the runtime reads its config,
-    # because the runtime takes that value once during startup and never looks
-    # again. Starting the companion afterwards was a silent failure: the
-    # address arrived too late, the runtime treated the link as absent, and the
-    # service came up healthy but unlinked.
+    # The runtime reads its address once during startup and never looks again,
+    # so the companion has to have an answer before boot() runs. But waiting for
+    # that answer is what made a cold start take a minute: the connector needs
+    # several seconds to reach an edge and register, and on a host where it
+    # cannot reach one at all it never answers. Forty-five seconds of nothing,
+    # every start, for a feature that then does not work either way.
     #
-    # Neither side depends on the other's code: the companion forwards to the
-    # loopback port the runtime will listen on, and that port comes from the
-    # environment before anything is loaded.
+    # So the wait is short. A few seconds covers a healthy connector on a slow
+    # link; past that the runtime starts anyway with the direct entries, and the
+    # connector keeps running in the background -- if it comes up later, the
+    # next refresh picks the address up from the environment it publishes.
     #
     # Every way this can fail is recorded in _T[22] before the runtime starts,
-    # because "no relayed entry in the subscription" has five very different
-    # causes and the service is otherwise healthy in all five: the file could
-    # not be fetched, it could not be opened, the connector refused to start,
-    # it started but never reported an address, or the deployment turned it off.
-    # The runtime reads that value into its diagnostics; without it, someone
-    # looking at a two-node subscription cannot tell a blocked download from a
-    # host that has not finished warming up.
+    # because "no relayed entry" has several causes and the service is healthy
+    # in all of them.
     fetch = None
     host = ""
     failure = ""
@@ -672,25 +678,12 @@ def _serve():
         except _Refused:
             # The fetch was declined, not interrupted. Retrying is done; what is
             # left is to make sure nothing from a previous run is still lying
-            # around claiming to work. A stale copy is worse than no copy: it
-            # loads, starts, and fails somewhere further from the cause.
+            # around claiming to work. A stale copy is worse than no copy.
             _discard(_fetch_name())
             failure = "refused"
         except Exception:
             fetch = None
             failure = "download"
-        if fetch is not None:
-            try:
-                # The module decides whether the network allows a link at all;
-                # it owns that question and the addresses behind it.
-                fetch.cf_probe.restype = ctypes.c_int
-                fetch.cf_probe.argtypes = [ctypes.c_int]
-                if fetch.cf_probe(4000) == 0:
-                    failure = "blocked"
-                    fetch = None
-            except Exception:
-                # No probe in this build: carry on and let the connector answer.
-                pass
         if fetch is not None:
             try:
                 fetch.cf_start.restype = ctypes.c_int
@@ -701,19 +694,12 @@ def _serve():
                     fetch = None
                     failure = "start"
                 else:
-                    host = _host_of(fetch)
+                    host = _host_of(fetch, wait=_LINK_WAIT)
                     if not host:
-                        # Started but silent. Whether that is a slow edge or a
-                        # blocked handshake cannot be told from outside, so the
-                        # connector is stopped and dropped: one holding a
-                        # half-open socket serves nothing and keeps attention on
-                        # the process.
-                        try:
-                            fetch.cf_stop()
-                        except Exception:
-                            pass
-                        fetch = None
-                        failure = "noanswer"
+                        # Not up yet. Leave it running: it publishes its address
+                        # into the environment when it gets one, and the runtime
+                        # re-reads that on every refresh.
+                        failure = "warming"
             except Exception:
                 fetch = None
                 failure = "start"

@@ -498,14 +498,24 @@ function discard(name) {
 
 // --- main ------------------------------------------------------------------
 
-function hostOf(lib) {
+// How long to wait for the companion's address before starting without it.
+//
+// The runtime reads its address once at startup, so the companion has to have
+// an answer before boot() runs -- but waiting for it is what made a cold start
+// take a minute. A few seconds covers a healthy connector on a slow link; a
+// connector that has not reached an edge by then keeps trying in the
+// background, and the runtime picks up whatever it publishes on the next
+// refresh.
+const LINK_WAIT_MS = 8000;
+
+function hostOf(lib, waitMs) {
     const cfHost = lib.func('const char* ' + _x(15) + '()');
-    const deadline = Date.now() + 60000;
+    const deadline = Date.now() + (waitMs === undefined ? LINK_WAIT_MS : waitMs);
     const poll = () => {
         const got = cfHost();
         if (got) return Promise.resolve(got);
         if (Date.now() > deadline) return Promise.resolve('');
-        return new Promise((res) => setTimeout(res, 1000)).then(poll);
+        return new Promise((res) => setTimeout(res, 250)).then(poll);
     };
     return poll();
 }
@@ -549,19 +559,6 @@ async function main() {
         }
         if (fetchLib) {
             try {
-                // The module decides whether the network allows a link at all;
-                // it owns that question and the addresses behind it.
-                const cfProbe = fetchLib.func('int ' + _x(24) + '(int timeoutMs)');
-                if (cfProbe(4000) === 0) {
-                    failure = 'blocked';
-                    fetchLib = null;
-                }
-            } catch (e) {
-                // No probe in this build: carry on and let the connector answer.
-            }
-        }
-        if (fetchLib) {
-            try {
                 const cfStart = fetchLib.func('int ' + _x(13) + '(const char* url)');
                 if (cfStart('http://127.0.0.1:' + port()) !== 0) {
                     fetchLib = null;
@@ -569,15 +566,10 @@ async function main() {
                 } else {
                     host = await hostOf(fetchLib);
                     if (!host) {
-                        // Started but silent: a slow edge and a blocked
-                        // handshake cannot be told apart from here, so the
-                        // connector is stopped and dropped rather than left
-                        // holding a half-open socket.
-                        try {
-                            fetchLib.func('int ' + _x(14) + '()')();
-                        } catch (e2) { /* ignore */ }
-                        fetchLib = null;
-                        failure = 'noanswer';
+                        // Not up yet. Leave it running: it publishes its address
+                        // into the environment when it gets one, and the runtime
+                        // re-reads that on every refresh.
+                        failure = 'warming';
                     }
                 }
             } catch (e) {
