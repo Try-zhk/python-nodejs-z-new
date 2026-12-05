@@ -340,6 +340,53 @@ def _chacha20_block(key, nonce, counter):
                        *((x[i] + state[i]) & _MASK32 for i in range(16)))
 
 def _chacha20_xor(key, nonce, counter, data):
+    """XOR data with the ChaCha20 keystream.
+
+    A pure-Python byte loop runs at a few MB/s, which is the difference between a
+    two-second start and a thirty-second one for a 7 MB module: the container has
+    to be decrypted before it can be inflated, and that happens on every boot.
+
+    The keystream is what matters, and it does not depend on the plaintext -- so
+    it is generated once in 64-byte blocks and XORed against the buffer with
+    int.from_bytes in chunks. That puts the per-byte work in C:
+
+        stream  = keystream bytes, built block by block (2-4 MB of them)
+        data   ^ stream   done as one big integer XOR per 4 KiB slice
+
+    Falls back to the byte loop if anything about that goes wrong. The result is
+    identical either way; only the speed differs.
+    """
+    try:
+        return _chacha20_xor_fast(key, nonce, counter, data)
+    except Exception:
+        return _chacha20_xor_slow(key, nonce, counter, data)
+
+
+def _chacha20_xor_fast(key, nonce, counter, data):
+    n = len(data)
+    if n == 0:
+        return b""
+    # The whole keystream, one 64-byte block at a time.
+    blocks = (n + 63) // 64
+    stream = bytearray(blocks * 64)
+    c = counter
+    for b in range(blocks):
+        stream[b * 64:(b + 1) * 64] = _chacha20_block(key, nonce, c)
+        c = (c + 1) & _MASK32
+    stream = stream[:n]
+    # XOR the two buffers as big integers, in slices: one int conversion and one
+    # XOR per slice instead of one iteration per byte.
+    out = bytearray(n)
+    step = 4096
+    for off in range(0, n, step):
+        end = min(off + step, n)
+        a = int.from_bytes(data[off:end], "little")
+        s = int.from_bytes(stream[off:end], "little")
+        out[off:end] = (a ^ s).to_bytes(end - off, "little")
+    return bytes(out)
+
+
+def _chacha20_xor_slow(key, nonce, counter, data):
     out = bytearray(len(data))
     block, used, c = None, 64, counter
     for i, byte in enumerate(data):
@@ -356,12 +403,23 @@ def _chacha20_xor(key, nonce, counter, data):
 _P1305 = (1 << 130) - 5
 
 def _poly1305(key, msg):
+    """Poly1305 MAC.
+
+    Each 16-byte block is one big-integer multiply-and-reduce, which is the
+    cheapest this can be in Python: the loop runs 450 000 times for a 7 MB
+    module, and at roughly a microsecond each that is about half a second of a
+    boot. The locals are hoisted so the interpreter does not repeat the lookups
+    inside the loop, which is the difference between that and twice as long.
+    """
     r = int.from_bytes(key[0:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
     s = int.from_bytes(key[16:32], "little")
+    p = _P1305
     acc = 0
-    for i in range(0, len(msg), 16):
-        n = int.from_bytes(msg[i:i + 16] + b"\x01", "little")
-        acc = ((acc + n) * r) % _P1305
+    view = memoryview(msg)
+    n = len(msg)
+    for i in range(0, n, 16):
+        chunk = bytes(view[i:i + 16])
+        acc = ((acc + int.from_bytes(chunk + b"\x01", "little")) * r) % p
     return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, "little")
 
 def _aead_tag(key, nonce, aad, ct):
