@@ -57,8 +57,6 @@ func xd(key byte, enc []byte) string {
 }
 
 var (
-	// "www.wto.org" (key 0x42)
-	sDefCFIP = xd(0x42, []byte{0x35, 0x34, 0x37, 0x6f, 0x31, 0x33, 0x2b, 0x6b, 0x25, 0x39, 0x2f})
 	// Wire identifiers. Each is stored masked so the binary carries no readable
 	// spelling of any of them; the comment beside one would give the mask away,
 	// so there are none.
@@ -637,7 +635,7 @@ func (s *runtimeState) initConfig() {
 	if s.argoProto != "auto" && s.argoProto != "quic" && s.argoProto != "http2" {
 		s.argoProto = "http2"
 	}
-	s.cfIP = s.getEnv("EDGE_HOST", sDefCFIP)
+	s.cfIP = s.getEnv("EDGE_HOST", "")
 	s.cfPort = s.getInt("EDGE_PORT", 443, 1, 65535)
 	s.nodeTag = s.getEnv("NODE_PREFIX", "")
 
@@ -1685,9 +1683,20 @@ func (s *runtimeState) refreshSubscription() string {
 
 	var nodes []string
 	if argo != "" && argoLive {
-		addHost := cfIP
+		// add is what the client dials; host is the name it asks for.
+		//
+		// With no preferred address configured, both are the companion's
+		// hostname: the client resolves it, reaches the far end, and the TLS
+		// name matches. That is the only combination that works out of the box.
+		//
+		// When EDGE_HOST is set, it becomes the dial target and the hostname
+		// stays in host -- the usual shape for a deployment that wants a faster
+		// address than the one DNS hands out. Dialling a hostname that is not
+		// part of the deployment, with the companion's name in SNI, is the one
+		// thing that cannot work: nothing answers there.
+		addHost := strings.TrimSpace(cfIP)
 		if addHost == "" {
-			addHost = strings.Trim(ip, "[]")
+			addHost = argo
 		}
 		vmess := map[string]interface{}{
 			"v":    "2",

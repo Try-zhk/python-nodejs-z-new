@@ -606,11 +606,16 @@ def _serve():
         except Exception:
             fetch = None
 
-    # HOST_IP wins when it is set: a deployment that already knows its public
-    # address does not need to wait on anything to learn it, and one behind a
-    # NAT that the companion cannot see needs the manual value to work at all.
+    # HOST_IP is a fallback, not an override.
+    #
+    # The address the companion reports is the one clients must use: it is the
+    # name the far end answers on, and substituting the server's own IP for it
+    # produces a node that connects to this host directly and never reaches the
+    # companion at all. HOST_IP exists for the case where the companion did not
+    # come up, or came up without a name -- a machine behind a NAT that has a
+    # public address of its own to advertise.
     pinned = _host_ip()
-    if pinned:
+    if not host and pinned:
         host = pinned
     if host:
         # Read by the runtime during startup; it publishes this address so

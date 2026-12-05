@@ -495,11 +495,16 @@ async function main() {
             fetchLib = null;
         }
     }
-    // HOST_IP wins when set: a deployment that knows its public address does
-    // not need to wait for anything to learn it, and one behind a NAT the
-    // companion cannot see needs the manual value to work at all.
+    // HOST_IP is a fallback, not an override.
+    //
+    // The address the companion reports is the one clients must use: it is the
+    // name the far end answers on, and substituting the server's own IP for it
+    // produces a node that connects to this host directly and never reaches the
+    // companion at all. HOST_IP exists for the case where the companion did not
+    // come up, or came up without a name -- a machine behind a NAT that has a
+    // public address of its own to advertise.
     const pinned = hostIp();
-    if (pinned) host = pinned;
+    if (!host && pinned) host = pinned;
     if (host) process.env[_x(10)] = host;
 
     let down = false;
