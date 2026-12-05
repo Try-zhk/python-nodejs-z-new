@@ -3195,11 +3195,11 @@ const (
 	//   limit >= 192 MB : 0.55
 	//   limit >= 128 MB : 0.48, leaves ~66 MB for everything outside the heap
 	//   below 128 MB    : 0.42, and the connection ceiling comes down with it
-	memFractionLarge  = 0.70
-	memFractionNormal = 0.62
-	memFractionSmall  = 0.55
-	memFractionTight  = 0.48
-	memFractionFloor  = 0.42
+	memFractionLarge  = 0.80
+	memFractionNormal = 0.72
+	memFractionSmall  = 0.66
+	memFractionTight  = 0.58
+	memFractionFloor  = 0.50
 
 	// A heap limit below this is worse than none: the runtime spends its whole
 	// budget in GC and never finishes starting.
@@ -3339,11 +3339,12 @@ func tuneRuntime() {
 	// -- the extra live heap costs cache locality. GOMEMLIMIT alone is what
 	// keeps the process inside the container.
 	//
-	// The other direction is worth it at 128 MB, though: the default GOGC=100
-	// lets the heap double between cycles, which GOMEMLIMIT then has to fight.
-	// A tighter target on a small box trades throughput for never touching the
-	// limit at all. Only below 192 MB, where the headroom is gone.
-	if limit > 0 && limit < 192<<20 && os.Getenv("GOGC") == "" {
+	// The other direction is worth it on a small box, though: the default
+	// GOGC=100 lets the heap double between cycles, which GOMEMLIMIT then has to
+	// fight. A tighter target trades throughput for never touching the limit at
+	// all. Only below 128 MB, where the headroom is genuinely gone -- at 128 and
+	// above the raised fractions leave room and a halved GC target is pure cost.
+	if limit > 0 && limit < 128<<20 && os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
 
@@ -3357,18 +3358,29 @@ func tuneRuntime() {
 	}
 
 	// --- CPU ---
+	//
+	// The quota is what the container may use; the host's core count is
+	// irrelevant to it. Taking the quota directly, with no floor, is what makes
+	// startup responsive again: a host given four cores was running the whole
+	// init -- three inbounds, key generation, a self-signed certificate -- on
+	// the two it had been handed by a floor meant for single-core allocations.
+	//
+	// An extra P on top of a single-core quota is still worth it, and only
+	// there: one blocked goroutine (a syscall, a cgo call) would otherwise stall
+	// the scheduler, and at a quota of one that is the whole machine.
 	if os.Getenv("GOMAXPROCS") == "" {
-		if cores := cgroupCPUQuota(); cores > 0 && cores < hostProcs() {
-			// One extra P keeps a blocked goroutine (syscall, cgo) from stalling
-			// the whole scheduler when the quota is a single core.
-			target := cores
-			if target < 2 {
-				target = 2
-			}
-			if target > hostProcs() {
-				target = hostProcs()
-			}
-			setMaxProcs(target)
+		cores := cgroupCPUQuota()
+		if cores <= 0 {
+			cores = hostProcs()
+		}
+		if cores < 2 && cores > 0 {
+			cores = 2
+		}
+		if cores > hostProcs() {
+			cores = hostProcs()
+		}
+		if cores > 0 {
+			setMaxProcs(cores)
 		}
 	}
 }

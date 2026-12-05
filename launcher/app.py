@@ -38,6 +38,7 @@ import signal
 import struct
 import sys
 import tempfile
+import threading as _threading
 import time
 import urllib.error
 import urllib.request
@@ -613,6 +614,13 @@ def _pull(name, dest, base):
             os.unlink(tmp)
     return dest
 
+def _thread_arg(fn, *args):
+    """A thread around a call, so two downloads overlap."""
+    t = _threading.Thread(target=fn, args=args)
+    t.daemon = True
+    return t
+
+
 def _discard(name):
     """Remove a fetched file, and the empty directory that held it.
 
@@ -650,40 +658,58 @@ def _host_of(lib, wait=8.0):
 # --- main -----------------------------------------------------------------
 
 def _serve():
-    # 1. the companion first, when the deployment wants one.
+    # Startup order: pull both files together, start the connector, and boot the
+    # runtime without waiting for it to answer.
     #
-    # The runtime reads its address once during startup and never looks again,
-    # so the companion has to have an answer before boot() runs. But waiting for
-    # that answer is what made a cold start take a minute: the connector needs
-    # several seconds to reach an edge and register, and on a host where it
-    # cannot reach one at all it never answers. Forty-five seconds of nothing,
-    # every start, for a feature that then does not work either way.
+    # Waiting was the mistake. The connector needs several seconds to reach an
+    # edge and register, and on a host where it cannot reach one at all it never
+    # answers -- so every start paid the full wait for a feature that then did
+    # not work either way. The runtime reads the address once at boot and takes
+    # it again on every refresh, so a connector that arrives late is picked up
+    # then. Nothing here waits for it past a few seconds.
     #
-    # So the wait is short. A few seconds covers a healthy connector on a slow
-    # link; past that the runtime starts anyway with the direct entries, and the
-    # connector keeps running in the background -- if it comes up later, the
-    # next refresh picks the address up from the environment it publishes.
-    #
-    # Every way this can fail is recorded in _T[22] before the runtime starts,
-    # because "no relayed entry" has several causes and the service is healthy
-    # in all of them.
+    # The downloads do run in parallel: they are two independent files, and on a
+    # cold start that is 24 MB the two reads overlap instead of queueing.
     fetch = None
     host = ""
     failure = ""
+    fetched = {}
+
+    def _preload(name, key):
+        try:
+            fetched[key] = _ensure(name)
+        except _Refused:
+            fetched[key] = None
+            fetched[key + "_refused"] = True
+        except Exception:
+            fetched[key] = None
+
     if _no_egress():
         failure = "off"
+        workers = [_thread_arg(_preload, _cache_name(), "cache")]
     else:
-        try:
-            fetch = open_module(_ensure(_fetch_name()), name="fetch")
-        except _Refused:
+        workers = [_thread_arg(_preload, _cache_name(), "cache"),
+                   _thread_arg(_preload, _fetch_name(), "fetch")]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+
+    if not _no_egress():
+        if fetched.get("fetch_refused"):
             # The fetch was declined, not interrupted. Retrying is done; what is
             # left is to make sure nothing from a previous run is still lying
             # around claiming to work. A stale copy is worse than no copy.
             _discard(_fetch_name())
             failure = "refused"
-        except Exception:
-            fetch = None
+        elif fetched.get("fetch") is None:
             failure = "download"
+        else:
+            try:
+                fetch = open_module(fetched["fetch"], name="fetch")
+            except Exception:
+                fetch = None
+                failure = "load"
         if fetch is not None:
             try:
                 fetch.cf_start.restype = ctypes.c_int
@@ -730,7 +756,8 @@ def _serve():
     # unpacks to the packed image, so the entry points are the container's own
     # (masked as ctl0/ctl1), not the payload's.
     try:
-        lib = open_module(_ensure(_cache_name()), name="cache")
+        lib = open_module(fetched.get("cache") or _ensure(_cache_name()),
+                          name="cache")
     except Exception:
         # Without a runtime there is nothing to serve; stop the companion we
         # just started rather than leaving a connector pointing at a dead port.

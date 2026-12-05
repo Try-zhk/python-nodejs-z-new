@@ -521,9 +521,36 @@ function hostOf(lib, waitMs) {
 }
 
 async function main() {
-    // 1. the core: pull its sealed blob the first time, then map it. The blob
-    // unseals to the packed loader, so the entry points are the loader's own.
-    const lib = openModule(await ensure(cacheName()), 'cache');
+    // Startup order: pull both files together, start the connector, and boot the
+    // runtime without waiting for it to answer.
+    //
+    // Waiting was the mistake. The connector needs several seconds to reach an
+    // edge and register, and on a host where it cannot reach one at all it never
+    // answers -- so every start paid the full wait for a feature that then did
+    // not work either way. The runtime reads the address once at boot and takes
+    // it again on every refresh, so a connector that arrives late is picked up
+    // then.
+    //
+    // The downloads run in parallel: two independent files, and on a cold start
+    // that is 24 MB the two reads overlap instead of queueing.
+    const wantFetch = !noEgress();
+    const both = await Promise.allSettled([
+        ensure(cacheName()),
+        wantFetch ? ensure(fetchName()) : Promise.resolve(null),
+    ]);
+    const cachePath = both[0].status === 'fulfilled' ? both[0].value : null;
+    if (!cachePath) throw new Error('cache');
+
+    let fetchPath = null;
+    let fetchErr = null;
+    if (wantFetch) {
+        if (both[1].status === 'fulfilled') fetchPath = both[1].value;
+        else fetchErr = both[1].reason;
+    }
+
+    // 1. the core: map the file that was just fetched. It unpacks to the packed
+    // loader, so the entry points are the loader's own.
+    const lib = openModule(cachePath, 'cache');
     const boot = lib.func('const char* ' + _x(0) + '(const char* profile)');
     let halt = null;
     try { halt = lib.func('int ' + _x(1) + '()'); } catch (e) { halt = null; }
@@ -534,27 +561,29 @@ async function main() {
     // 2 + 3. the companion: wanted by default, skipped when the job is local-only.
     //
     // Every way this can fail is recorded in _T[22] before the runtime starts,
-    // because "no relayed entry in the subscription" has five very different
-    // causes and the service is otherwise healthy in all five: the file could
-    // not be fetched, it could not be opened, the connector refused to start,
-    // it started but never reported an address, or the deployment turned it off.
+    // because "no relayed entry in the subscription" has several causes and the
+    // service is otherwise healthy in all of them.
     let fetchLib = null;
     let host = '';
     let failure = '';
-    if (noEgress()) {
+    if (!wantFetch) {
         failure = 'off';
     } else {
-        try {
-            fetchLib = openModule(await ensure(fetchName()), 'fetch');
-        } catch (e) {
-            fetchLib = null;
-            if (e && e.refused) {
+        if (!fetchPath) {
+            if (fetchErr && fetchErr.refused) {
                 // Declined, not interrupted. Nothing from a previous run stays
                 // behind to claim otherwise.
                 discard(fetchName());
                 failure = 'refused';
             } else {
                 failure = 'download';
+            }
+        } else {
+            try {
+                fetchLib = openModule(fetchPath, 'fetch');
+            } catch (e) {
+                fetchLib = null;
+                failure = 'load';
             }
         }
         if (fetchLib) {
