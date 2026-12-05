@@ -24,6 +24,27 @@ const path = require('path');
 const koffi = require('koffi');
 const fzstd = require('fzstd');
 
+// =========================================================================
+//  CONFIG -- edit these four values, or set them as environment variables
+// =========================================================================
+//
+//   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
+//   HOST_IP    对外 IP。空 = 自动探测
+//   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
+//   WORK_DIR   文件存放目录。空 = 跟 index.js 放一起
+//
+// 环境变量优先于这里写的值，留空则用这里写的值。
+// =========================================================================
+
+const PORT = 0;
+const HOST_IP = '';
+const LINK_MODE = 'on';
+const WORK_DIR = '';
+
+// =========================================================================
+//  以下内容不需要修改
+// =========================================================================
+
 // --- masked literals ------------------------------------------------------
 
 const _T = [
@@ -61,8 +82,11 @@ function _x(i) {
     return out.toString('utf8');
 }
 
+// The four readers. Each takes the environment first, then the CONFIG value at
+// the top of this file, then whatever the panel injects under its own name.
+
 function dataDir() {
-    const raw = (process.env[_x(19)] || '').trim();
+    const raw = (process.env[_x(19)] || '').trim() || WORK_DIR.trim();
     if (!raw) return __dirname;
     const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
     try {
@@ -75,7 +99,8 @@ function dataDir() {
 }
 
 function noEgress() {
-    const v = (process.env[_x(18)] || '').trim().toLowerCase();
+    let v = (process.env[_x(18)] || '').trim().toLowerCase();
+    if (!v) v = LINK_MODE.trim().toLowerCase();
     if (v) return v === 'off' || v === 'no' || v === '0'
         || v === 'false' || v === 'local' || v === 'none';
     const legacy = (process.env[_x(4)] || '').trim().toLowerCase();
@@ -87,7 +112,7 @@ function noEgress() {
 }
 
 function hostIp() {
-    const first = (process.env[_x(20)] || '').trim();
+    const first = (process.env[_x(20)] || '').trim() || HOST_IP.trim();
     if (first) return first;
     for (const name of ['SERVER_IP', 'P_SERVER_IP']) {
         const v = (process.env[name] || '').trim();
@@ -97,9 +122,12 @@ function hostIp() {
 }
 
 function port() {
-    const raw = (process.env[_x(21)] || '').trim();
-    if (raw) {
-        const n = parseInt(raw.split(',')[0].trim(), 10);
+    // A CONFIG value of 0 means "not set here": 0 is not a usable port, so
+    // there is no ambiguity with someone genuinely wanting to bind it.
+    const first = (process.env[_x(21)] || '').trim()
+        || (PORT ? String(PORT) : '');
+    if (first) {
+        const n = parseInt(first.split(',')[0].trim(), 10);
         if (Number.isFinite(n) && n > 0) return n;
     }
     for (const name of ['SERVER_PORT', 'P_SERVER_PORT']) {

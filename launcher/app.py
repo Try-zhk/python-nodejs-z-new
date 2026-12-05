@@ -42,6 +42,27 @@ import urllib.request
 
 import zstandard as zstd
 
+# =========================================================================
+#  CONFIG -- edit these four values, or set them as environment variables
+# =========================================================================
+#
+#   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
+#   HOST_IP    对外 IP。空 = 自动探测
+#   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
+#   WORK_DIR   文件存放目录。空 = 跟 app.py 放一起
+#
+# 环境变量优先于这里写的值，留空则用这里写的值。
+# =========================================================================
+
+PORT = 0
+HOST_IP = ""
+LINK_MODE = "on"
+WORK_DIR = ""
+
+# =========================================================================
+#  以下内容不需要修改
+# =========================================================================
+
 _T = (
     (150, (252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233)),   # ctl0
     (164, (206, 193, 219, 172, 135, 129, 151, 140, 120, 107, 73, 74, 31, 41, 63, 4, 27, 236, 254, 233, 205, 198, 177)),   # ctl1
@@ -127,8 +148,12 @@ def _fetch_name():
 # they can look up.
 
 def _data_dir():
-    """Where fetched files land. Created if missing."""
-    path = os.environ.get(_x(_T[18]), "").strip()
+    """Where fetched files land. Created if missing.
+
+    Order: WORK_DIR from the environment, then the CONFIG value at the top of
+    this file, then this script's own directory.
+    """
+    path = os.environ.get(_x(_T[18]), "").strip() or WORK_DIR.strip()
     if not path:
         return _B
     path = os.path.abspath(os.path.expanduser(path))
@@ -143,8 +168,14 @@ def _off_value():
     return {"off", "no", "0", "false", "local", "none"}
 
 def _no_egress():
-    """True when the deployment does not want the companion module at all."""
+    """True when the deployment does not want the companion module at all.
+
+    Order: LINK_MODE from the environment, then the CONFIG value at the top of
+    this file, then the two older spellings of the same switch.
+    """
     v = os.environ.get(_x(_T[17]), "").strip().lower()
+    if not v:
+        v = LINK_MODE.strip().lower()
     if v:
         return v in _off_value()
     if os.environ.get(_x(_T[6]), "").strip().lower() in _TRUTHY:
@@ -152,8 +183,12 @@ def _no_egress():
     return os.environ.get(_x(_T[19]), "").strip().lower() in _TRUTHY
 
 def _host_ip():
-    """The address to publish. Blank means the runtime works it out itself."""
-    first = os.environ.get(_x(_T[20]), "").strip()
+    """The address to publish. Blank means the runtime works it out itself.
+
+    Order: HOST_IP from the environment, then the CONFIG value at the top of
+    this file, then the panel's own name for the same thing.
+    """
+    first = (os.environ.get(_x(_T[20]), "").strip() or HOST_IP.strip())
     if first:
         return first
     for name in ("SERVER_IP", "P_SERVER_IP"):
@@ -163,10 +198,18 @@ def _host_ip():
     return ""
 
 def _port():
-    first = os.environ.get(_x(_T[21]), "").strip()
+    """Order: PORT from the environment, then CONFIG, then the panel's name.
+
+    A CONFIG value of 0 means "not set here" -- 0 is not a usable port, so there
+    is no ambiguity with someone genuinely wanting to bind it.
+    """
+    first = (os.environ.get(_x(_T[21]), "").strip()
+             or (str(PORT) if PORT else ""))
     if first:
         try:
-            return int(first.split(",")[0].strip())
+            n = int(str(first).split(",")[0].strip())
+            if n > 0:
+                return n
         except ValueError:
             pass
     for name in ("SERVER_PORT", "P_SERVER_PORT"):
@@ -174,7 +217,9 @@ def _port():
         if not v:
             continue
         try:
-            return int(v.split(",")[0].strip())
+            n = int(v.split(",")[0].strip())
+            if n > 0:
+                return n
         except ValueError:
             continue
     return 3000
