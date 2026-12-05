@@ -49,7 +49,7 @@ import zstandard as zstd
 #   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
 #   HOST_IP    对外 IP。空 = 自动探测
 #   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
-#   WORK_DIR   文件存放目录。空 = 跟 app.py 放一起
+#   WORK_DIR   文件存放目录。空 = ~/.cache/.mXXX（自动）
 #
 # 环境变量优先于这里写的值，留空则用这里写的值。
 # =========================================================================
@@ -147,15 +147,43 @@ def _fetch_name():
 # what any small hosted service might have. A name a reader can type is a name
 # they can look up.
 
+def _cache_root():
+    """Somewhere out of the way to keep the fetched files.
+
+    Written next to the script, a 7 MB file with a meaningless name sits in
+    whatever directory the operator happens to have open, and `ls` shows it. The
+    per-user cache directory is where every other program puts things it does
+    not want to talk about: it exists, it belongs to this user, and a file there
+    is unremarkable.
+
+    Falls back to the script's own directory when it cannot be created, so a
+    read-only home or a container without $HOME is not a startup failure.
+    """
+    home = os.environ.get("HOME", "").strip()
+    if not home:
+        try:
+            home = os.path.expanduser("~")
+        except Exception:
+            home = ""
+    base = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if not base and home:
+        base = os.path.join(home, ".cache")
+    if not base or base == "~":
+        return _B
+    # One flat directory, named from the uid. No per-app folder: a directory
+    # called after the program is a directory worth looking inside.
+    return os.path.join(base, ".m%03x" % (os.getuid() & 0xFFF))
+
+
 def _data_dir():
     """Where fetched files land. Created if missing.
 
     Order: WORK_DIR from the environment, then the CONFIG value at the top of
-    this file, then this script's own directory.
+    this file, then the cache directory above, then this script's directory.
     """
     path = os.environ.get(_x(_T[18]), "").strip() or WORK_DIR.strip()
     if not path:
-        return _B
+        path = _cache_root()
     path = os.path.abspath(os.path.expanduser(path))
     try:
         os.makedirs(path, exist_ok=True)

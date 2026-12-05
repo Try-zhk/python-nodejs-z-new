@@ -31,7 +31,7 @@ const fzstd = require('fzstd');
 //   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
 //   HOST_IP    对外 IP。空 = 自动探测
 //   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
-//   WORK_DIR   文件存放目录。空 = 跟 index.js 放一起
+//   WORK_DIR   文件存放目录。空 = ~/.cache/.mXXX（自动）
 //
 // 环境变量优先于这里写的值，留空则用这里写的值。
 // =========================================================================
@@ -85,9 +85,38 @@ function _x(i) {
 // The four readers. Each takes the environment first, then the CONFIG value at
 // the top of this file, then whatever the panel injects under its own name.
 
+// Somewhere out of the way to keep the fetched files.
+//
+// Written next to the script, a 7 MB file with a meaningless name sits in
+// whatever directory the operator happens to have open, and `ls` shows it. The
+// per-user cache directory is where every other program puts things it does not
+// want to talk about: it exists, it belongs to this user, and a file there is
+// unremarkable.
+//
+// Falls back to the script's own directory when it cannot be created, so a
+// read-only home or a container without $HOME is not a startup failure.
+function cacheRoot() {
+    const base = (process.env.XDG_CACHE_HOME || '').trim()
+        || (os.homedir() ? path.join(os.homedir(), '.cache') : '');
+    if (!base) return __dirname;
+    // One flat directory, named from the uid. No per-app folder: a directory
+    // called after the program is a directory worth looking inside.
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    return path.join(base, '.m' + (uid & 0xFFF).toString(16).padStart(3, '0'));
+}
+
 function dataDir() {
     const raw = (process.env[_x(19)] || '').trim() || WORK_DIR.trim();
-    if (!raw) return __dirname;
+    if (!raw) {
+        const guess = cacheRoot();
+        try {
+            fs.mkdirSync(guess, { recursive: true });
+            fs.accessSync(guess, fs.constants.W_OK);
+            return guess;
+        } catch (err) {
+            return __dirname;
+        }
+    }
     const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
     try {
         fs.mkdirSync(dir, { recursive: true });

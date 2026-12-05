@@ -59,19 +59,16 @@ func xd(key byte, enc []byte) string {
 var (
 	// "www.wto.org" (key 0x42)
 	sDefCFIP = xd(0x42, []byte{0x35, 0x34, 0x37, 0x6f, 0x31, 0x33, 0x2b, 0x6b, 0x25, 0x39, 0x2f})
-	// "zhkarc" (key 0x21)
+	// Wire identifiers. Each is stored masked so the binary carries no readable
+	// spelling of any of them; the comment beside one would give the mask away,
+	// so there are none.
 	sDefSub = xd(0x21, []byte{0x5b, 0x48, 0x48, 0x43, 0x57, 0x47})
-	// "salamander" (key 0x61)
 	sObfsType = xd(0x61, []byte{0x12, 0x01, 0x0f, 0x03, 0x08, 0x05, 0x09, 0x02, 0x0c, 0x1a})
-	// "hysteria2" (key 0x19)
 	sProtoHy2 = xd(0x19, []byte{0x71, 0x61, 0x68, 0x6e, 0x78, 0x6e, 0x76, 0x7f, 0x23})
-	// "vless" (key 0x27)
 	sProtoVless = xd(0x27, []byte{0x51, 0x4a, 0x40, 0x57, 0x50})
-	// "vmess" (key 0x27)
 	sProtoVmess = xd(0x27, []byte{0x51, 0x4b, 0x40, 0x57, 0x50})
-	// "xtls-rprx-vision" (key 0x37)
 	sFlowVision = xd(0x37, []byte{0x4f, 0x42, 0x59, 0x47, 0x1e, 0x40, 0x41, 0x42, 0x47, 0x13, 0x4b, 0x55, 0x48, 0x53, 0x56, 0x56})
-	// Node tag labels, kept out of plain strings as well.
+	// Tag labels, same treatment.
 	sTagHy2     = xd(0x51, []byte{0x19, 0x09, 0x61})
 	sTagReality = xd(0x33, []byte{0x61, 0x77, 0x70, 0x7c, 0x7e, 0x62, 0x6c})
 	sTagVmess   = xd(0x47, []byte{0x11, 0x0b, 0x00, 0x17, 0x10})
@@ -223,8 +220,8 @@ var (
 	redactHost = regexp.MustCompile(`[a-z0-9-]{2,}\.` + regexp.QuoteMeta(`%s`))
 )
 
-// redact strips anything that would identify the tunnel, an address or a URL
-// from a log line. Set DEBUG_LOG=1 with TUNNEL_DEBUG=1 to keep the raw text.
+// redact strips anything that would identify the link, an address or a URL
+// from a log line. Debug logging keeps the raw text.
 //
 // Secrets are read through app.getEnv, not buildEnv: buildEnv only ever sees
 // the values compiled in at build time, so a token supplied at runtime was
@@ -252,7 +249,7 @@ func redact(text string) string {
 	return text
 }
 
-// maskHost keeps just enough of an assigned hostname to tell tunnels apart.
+// maskHost keeps just enough of a hostname to tell two of them apart.
 func maskHost(host string) string {
 	host = strings.TrimSpace(host)
 	if host == "" {
@@ -278,7 +275,7 @@ func maskHost(host string) string {
 // the old spellings means a deployment configured before the rename keeps
 // working; the new ones are what documentation and a fresh setup use.
 var envAliases = map[string][]string{
-	// Tunnel
+	// Link
 	"TUNNEL_SECRET": {"ARGO_AUTH", "TUNNEL_TOKEN"},
 	"PUBLIC_HOST":   {"ARGO_DOMAIN"},
 	"CDN_PROTOCOL":  {"ARGO_PROTOCOL"},
@@ -362,7 +359,7 @@ func (s *runtimeState) getEnv(key, def string) string {
 	// The workflow writes the neutral names, but advanced_json passes whatever
 	// an operator typed straight through -- including an old spelling, which is
 	// still documented in older notes. Looking only for key here meant a value
-	// compiled in under ARGO_AUTH was never found by a lookup for TUNNEL_SECRET,
+	// compiled in under one spelling was never found by a lookup for the other,
 	// and the setting silently did nothing.
 	names := []string{key}
 	if extra, ok := envAliases[key]; ok {
@@ -784,7 +781,7 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		_ = os.WriteFile(settingsPath, []byte(enc), 0600)
 	}
 
-	// REALITY short_id and spider path.
+	// Transport short_id and spider path.
 	//
 	// An empty short_id plus fp=chrome plus a fixed spx=%2F is the default shape
 	// of every deployment in this ecosystem, so one sample matches all of them.
@@ -882,39 +879,6 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 	return nil
 }
 
-// ============================================================================
-// Tunnel client: supervision helpers
-// ============================================================================
-
-// ---------------------------------------------------------------------------
-// Tunnel client: tunables and de-obfuscated literals
-// ---------------------------------------------------------------------------
-
-// The tunnel is Cloudflare's own client binary, run as a child process.
-//
-// The client itself does not live here. It is a separate sealed module
-// (fetch-<arch>.bin, built from tunnelwrap/) that the launcher starts before it
-// calls into this library; the module owns the connector and reports the
-// hostname it obtained, and the launcher hands that back as ARGO_DOMAIN. This
-// file only consumes the result: it never downloads, seals, spawns or supervises
-// a child process. That keeps the engine independent of the client's release
-// feed, and it means a deployment that wants no tunnel simply never starts the
-// module -- nothing here has to know.
-//
-// Wiring, in order:
-//
-//	launcher: cf_start(local origin)  ->  cf_host()  ->  ARGO_DOMAIN=<host>
-//	core.rt0: initConfig() reads ARGO_DOMAIN, marks the tunnel up
-//	core:     refreshSubscription() emits the vmess node
-//
-// If ARGO_DOMAIN is empty, no tunnel is assumed: the subscription carries the
-// direct nodes only.
-//
-// The decision itself lives in rt0, right after startEmbeddedEngine(): a named
-// tunnel is fixed, a bare hostname is quick, and neither means no vmess node.
-// A named tunnel without a hostname registers but has nothing to advertise, so
-// it reports tunnel_err=nodomain rather than looking healthy.
-
 // abortStart rolls back the bookkeeping done at the top of service_start, so a
 // failed start reports an error and can be retried instead of leaving the
 // process marked "running" with nothing listening.
@@ -936,11 +900,7 @@ func (s *runtimeState) abortStart() {
 	}
 }
 
-// startEmbeddedEngine builds and starts the embedded sing-box instance.
-//
-// Inbound list: vmess+ws on loopback (the tunnel origin), vless+reality on the
-// public port, hysteria2 on UDP. No cloudflared inbound: see the tunnel client
-// section above for why.
+// startEmbeddedEngine builds the in-process engine and starts its listeners.
 func (s *runtimeState) startEmbeddedEngine() error {
 	certFile := filepath.ToSlash(s.statePath("tls.crt"))
 	keyFile := filepath.ToSlash(s.statePath("tls.key"))
@@ -1088,9 +1048,9 @@ func (s *runtimeState) startEmbeddedEngine() error {
 }
 
 // ---------------------------------------------------------------------------
-// Tunnel state
+// Link state
 //
-// The client is a separate module; see the tunnelPresent comment above for the
+// The companion is a separate module; the state recorded here is what the
 // wiring. What lives here is only the bookkeeping the subscription and rt2()
 // read.
 // ---------------------------------------------------------------------------
@@ -1128,10 +1088,10 @@ func (s *runtimeState) startTelegramNotify() {
 }
 
 func (s *runtimeState) notifyTelegramWhenReady() {
-	// A tunnel that takes longer than a few minutes (Argo throttling, DNS warm
+	// A link that takes longer than a few minutes (upstream throttling, DNS warm
 	// up) used to end this loop for good, and the notification never came back
 	// after any single failure. Keep watching for half an hour instead, and
-	// only give up once the credentials are missing and the tunnel is down.
+	// only give up once the credentials are missing and the link is down.
 	deadline := time.Now().Add(30 * time.Minute)
 	failures := 0
 
@@ -1463,15 +1423,11 @@ func localAddrs() []string {
 	return out
 }
 
-// checkUDPEgress asks whether this host can send UDP *outbound*.
+// checkUDPEgress asks whether this host can send UDP outbound.
 //
-// That is a narrower question than "is Hysteria2 usable", and conflating the two
-// cost a whole node: the probe only ever tested DNS on port 53, so a PaaS that
-// filters 53 but passes QUIC lost the hysteria2 entry entirely -- even though a
-// client's TCP-over-Hysteria2 works fine without any outbound UDP, and even
-// though 443/UDP was open. Probe several ports and accept any success.
-//
-// FORCE_UDP=1 skips the probe when the operator knows the network is fine.
+// Narrower than "is the UDP transport usable", which is why it probes several
+// ports and accepts any success: a filter on one port says nothing about the
+// rest. FORCE_UDP=1 skips the probe when the network is known to be fine.
 func (s *runtimeState) checkUDPEgress() bool {
 	if s.noPublicPort || strings.EqualFold(s.getEnv("DISABLE_UDP", ""), "true") || s.getEnv("DISABLE_UDP", "") == "1" {
 		return false
@@ -1480,7 +1436,7 @@ func (s *runtimeState) checkUDPEgress() bool {
 		return true
 	}
 	// Any of these answering means outbound UDP works. Port 53 first (cheap and
-	// usually allowed), then 443 (QUIC) because some hosts filter DNS only.
+	// usually allowed), then 443 because some hosts filter one port only.
 	dnsQ := []byte{0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00, 0x00, 0x01, 0x00, 0x01}
 	for _, host := range []string{"223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53", "1.1.1.1:443", "8.8.8.8:443"} {
 		conn, err := net.DialTimeout("udp4", host, 2*time.Second)
@@ -1707,8 +1663,8 @@ func (s *runtimeState) refreshSubscription() string {
 	disabled := s.disableArgo
 	s.mu.RUnlock()
 
-	// The launcher can be restarted with the tunnel module dropped while the
-	// core keeps running, so trust the config over the cached flag: tunnelUp is
+	// The host can be restarted with the companion dropped while the
+	// runtime keeps running, so trust the config over the cached flag: it is
 	// a snapshot of what was true at boot.
 	if disabled || strings.TrimSpace(argo) == "" {
 		argoLive = false
@@ -1761,10 +1717,10 @@ func (s *runtimeState) refreshSubscription() string {
 		))
 	}
 
-	// Publish hysteria2 regardless of the outbound-UDP probe.
+	// Publish the UDP entry regardless of the outbound probe.
 	//
 	// The probe only tells us whether this host can send UDP somewhere; it says
-	// nothing about whether a client can reach the QUIC port, and TCP-over-Hy2
+	// nothing about whether a client can reach the UDP port, and the TCP form
 	// works even when outbound UDP is filtered. Withholding the node on a failed
 	// probe silently removed a working node, and printing a warning about it
 	// broke the "logs look like any other service" requirement. Both are gone:
@@ -1965,7 +1921,7 @@ func isTLSClientHello(buf []byte) bool {
 	}
 	// When the handshake header is available, its declared length must fit in
 	// the record. A probe that starts like a ClientHello and then contradicts
-	// itself is not a client, and routing it to REALITY is wasted work.
+	// is itself not a client, and routing it to the transport is wasted work.
 	if len(buf) >= 9 {
 		hsLen := (int(buf[6]) << 16) | (int(buf[7]) << 8) | int(buf[8])
 		if hsLen < 34 || hsLen > recLen-4 {
@@ -1992,7 +1948,7 @@ func (s *runtimeState) handleTCPConn(cs net.Conn) {
 	}
 	firstBytes := head[:n]
 
-	// TLS goes to the REALITY inbound; everything else is the camouflage site,
+	// A TLS handshake goes to the transport inbound; everything else is the site,
 	// served on this very connection. The old code dialled a loopback
 	// http.Server, which cost an extra TCP connection, two sockets and two
 	// goroutines per request -- and inherited net/http's header ordering.
@@ -2273,19 +2229,12 @@ func rt0(profile *C.char) *C.char {
 		return C.CString(err.Error())
 	}
 
-	// Tunnel state.
+	// Link state.
 	//
-	// The client is not started here: the launcher already brought the tunnel
-	// module up and published its hostname as ARGO_DOMAIN before boot(). All
-	// this side does is record what that hostname implies, so the subscription
-	// knows whether a vmess node can be advertised.
-	//
-	// "fixed":  ARGO_AUTH holds a named-tunnel token; ARGO_DOMAIN comes from the
-	//           operator's Zero Trust configuration.
-	// "quick":  no token, so the module minted an account-less tunnel and
-	//           ARGO_DOMAIN is the hostname it reported.
-	// "" :     nothing was started, or ARGO_DOMAIN never arrived; the
-	//           subscription stays on the direct nodes.
+	// The companion is started by the host before this runs; all this side does
+	// is record what its published address implies, so the node list knows
+	// whether a relayed entry can be advertised. An empty address means the
+	// list carries the direct entries only.
 	tunnelMode := ""
 	if !app.disableArgo {
 		switch {
@@ -2303,10 +2252,10 @@ func rt0(profile *C.char) *C.char {
 
 	// Recorded after the engine is up, not before.
 	//
-	// abortStart() clears the tunnel state on a failed start, and it used to run
+	// abortStart() clears the link state on a failed start, and it used to run
 	// after this block was already written -- so a start that failed once and
-	// succeeded on retry came up with tunnel_up false and advertised no vmess
-	// node, even though ARGO_DOMAIN was right there in the environment.
+	// succeeded on retry came up with link_up false and advertised no relay
+	// entry, even though the address was right there in the environment.
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
 	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""
@@ -2314,14 +2263,14 @@ func rt0(profile *C.char) *C.char {
 		app.tunnelHost = strings.TrimSpace(app.argoDomain)
 		app.tunnelErr = ""
 	} else if tunnelMode == "fixed" {
-		// A named tunnel with no ARGO_DOMAIN registers but there is no
+		// A named link with no address registers but there is no
 		// hostname to advertise; say so instead of looking healthy.
 		app.tunnelErr = "nodomain"
 	}
 	app.mu.Unlock()
 
 	if app.realStand {
-		// REALITY owns its own port, so the camouflage site owns the public one.
+		// The transport owns its own port, so the site owns the public one.
 		if err := app.listenFrontend(fmt.Sprintf(":%d", app.port)); err != nil {
 			app.abortStart()
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
@@ -2339,10 +2288,10 @@ func rt0(profile *C.char) *C.char {
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
-	// The notify loop waits for a vmess node, so it starts here rather than at
+	// The notify loop waits for a relayed entry, so it starts here rather than at
 	// boot: the subscription is not built until the address probe below runs.
 	//
-	// This call used to live in the tunnel supervisor, which no longer exists.
+	// Started as soon as the runtime is up, not when the link comes up.
 	// Without it the loop was never started and tg_sent stayed false forever,
 	// with tg_ready already true -- the credentials were fine, nothing was
 	// asking them to send.
@@ -2405,7 +2354,7 @@ func rt1() C.int {
 	if bx != nil {
 		_ = bx.Close()
 	}
-	// The tunnel module is owned by the launcher, which calls cf_stop() on its
+	// The companion is owned by the launcher, which calls cf_stop() on its
 	// own shutdown path. Clearing the state here is all this side should do:
 	// stopping a module we never started would be acting on someone else's
 	// resource, and the launcher may still be running.
@@ -2426,9 +2375,9 @@ func rt2() *C.char {
 
 	app.mu.RLock()
 	defer app.mu.RUnlock()
-	// There is no longer a child process to report a pid for: the client is a
-	// module inside the launcher's address space. tunnel_pid stays in the JSON
-	// shape at 0 so an older consumer reading the field does not see it vanish.
+	// There is no child process to report a pid for: the companion is a module
+	// in the host's address space. The field stays at 0 so an older consumer
+	// reading it does not see it vanish.
 	const pid = 0
 	app.subFileMu.Lock()
 	subFileEnabled := app.subFilePath != ""
@@ -3045,7 +2994,7 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 }
 
 // serveFrontendListener accepts on a listener the camouflage site owns directly
-// (REALITY on its own port).
+// (the transport on its own port).
 // listenFrontend binds synchronously so service_start can report the failure,
 // then serves in the background.
 func (s *runtimeState) listenFrontend(listenAddr string) error {
