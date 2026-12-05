@@ -495,16 +495,15 @@ async function main() {
             fetchLib = null;
         }
     }
-    // HOST_IP is a fallback, not an override.
+    // The runtime publishes whatever address it is handed. When a companion is
+    // running, only its hostname is ever correct: the far end routes by the name
+    // in the handshake, so a node built around this server's IP reaches a host
+    // that has never heard of that name and fails during TLS. There is no
+    // configuration in which the fallback helps here, so it does not apply here.
     //
-    // The address the companion reports is the one clients must use: it is the
-    // name the far end answers on, and substituting the server's own IP for it
-    // produces a node that connects to this host directly and never reaches the
-    // companion at all. HOST_IP exists for the case where the companion did not
-    // come up, or came up without a name -- a machine behind a NAT that has a
-    // public address of its own to advertise.
-    const pinned = hostIp();
-    if (!host && pinned) host = pinned;
+    // With no companion, there is no hostname to publish and the fallback is
+    // what keeps the direct entries pointing somewhere useful.
+    if (!host) host = hostIp();
     if (host) process.env[_x(10)] = host;
 
     let down = false;

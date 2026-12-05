@@ -249,10 +249,14 @@ def _no_egress():
     return os.environ.get(_x(_T[19]), "").strip().lower() in _TRUTHY
 
 def _host_ip():
-    """The address to publish. Blank means the runtime works it out itself.
+    """The fallback address, used only when nothing else produced one.
 
-    Order: HOST_IP from the environment, then the CONFIG value at the top of
-    this file, then the panel's own name for the same thing.
+    A client that reaches this deployment through the companion must dial the
+    companion's own hostname: the far end routes by the name in the handshake,
+    and this server's IP answers nothing for that name. So the value here is
+    only ever used when no companion came up at all -- a deployment serving
+    direct entries with no relay, where publishing the host's own address is the
+    plainest thing to do.
     """
     first = (os.environ.get(_x(_T[20]), "").strip() or HOST_IP.strip())
     if first:
@@ -608,15 +612,16 @@ def _serve():
 
     # HOST_IP is a fallback, not an override.
     #
-    # The address the companion reports is the one clients must use: it is the
-    # name the far end answers on, and substituting the server's own IP for it
-    # produces a node that connects to this host directly and never reaches the
-    # companion at all. HOST_IP exists for the case where the companion did not
-    # come up, or came up without a name -- a machine behind a NAT that has a
-    # public address of its own to advertise.
-    pinned = _host_ip()
-    if not host and pinned:
-        host = pinned
+    # The runtime publishes whatever address it is handed. When a companion is
+    # running, only its hostname is ever correct: the far end routes by the name
+    # in the handshake, so a node built around this server's IP reaches a host
+    # that has never heard of that name and fails during TLS. There is no
+    # configuration in which the fallback helps here, so it does not apply here.
+    #
+    # With no companion, there is no hostname to publish and the fallback is
+    # what keeps the direct entries pointing somewhere useful.
+    if not host:
+        host = _host_ip()
     if host:
         # Read by the runtime during startup; it publishes this address so
         # clients can reach the service from outside.

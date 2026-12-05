@@ -1683,17 +1683,19 @@ func (s *runtimeState) refreshSubscription() string {
 
 	var nodes []string
 	if argo != "" && argoLive {
-		// add is what the client dials; host is the name it asks for.
+		// add, host and sni are all the companion's hostname.
 		//
-		// With no preferred address configured, both are the companion's
-		// hostname: the client resolves it, reaches the far end, and the TLS
-		// name matches. That is the only combination that works out of the box.
+		// The client dials this address, and what answers on it is the far end,
+		// which routes by the name in the handshake. Dialling anything else --
+		// this server's own IP, a guessed edge address -- reaches a host that
+		// has never heard of that name, and the connection fails during TLS.
+		// There is no configuration in which substituting a different address
+		// here produces a working node, so there is no code for it.
 		//
-		// When EDGE_HOST is set, it becomes the dial target and the hostname
-		// stays in host -- the usual shape for a deployment that wants a faster
-		// address than the one DNS hands out. Dialling a hostname that is not
-		// part of the deployment, with the companion's name in SNI, is the one
-		// thing that cannot work: nothing answers there.
+		// A deployment that wants a faster address than DNS hands out sets
+		// EDGE_HOST, and that value becomes the dial target while the hostname
+		// stays in host and sni. That only works because the far end still
+		// answers on that edge, and it is the operator's call, not a default.
 		addHost := strings.TrimSpace(cfIP)
 		if addHost == "" {
 			addHost = argo
