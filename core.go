@@ -2285,7 +2285,7 @@ func rt0(profile *C.char) *C.char {
 	// the connector refused to start, it started but never reported an address,
 	// or the deployment turned it off. Without the reason they are
 	// indistinguishable from outside, which is the state this field ends.
-	hostReason := strings.TrimSpace(s.getEnv("LINK_FAIL", ""))
+	hostReason := strings.TrimSpace(app.getEnv("LINK_FAIL", ""))
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
 	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""

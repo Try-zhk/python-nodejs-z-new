@@ -29,9 +29,12 @@ func TestProbeTargetsAreTwo(t *testing.T) {
 		t.Fatalf("need at least two probe targets, have %d", len(edgeProbes))
 	}
 	for _, target := range edgeProbes {
-		addr, ok := target[0].(string)
-		if !ok || net.ParseIP(addr) == nil {
-			t.Fatalf("probe target %v is not a literal address", target[0])
+		if net.ParseIP(target.addr) == nil {
+			t.Fatalf("probe target %q is not a literal address", target.addr)
+		}
+		if target.port != 7844 {
+			t.Fatalf("probe target %q uses port %d, not the connector's",
+				target.addr, target.port)
 		}
 	}
 }

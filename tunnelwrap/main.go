@@ -255,7 +255,14 @@ func cf_host() *C.char {
 // connector's own network path, and the host should not have to know which port
 // that is, or which addresses answer on it.
 
-var edgeProbes = [][2]interface{}{
+// A typed struct rather than a pair of interfaces: the test asserts the address
+// parses, and an interface forces a type assertion to do it.
+type probeTarget struct {
+	addr string
+	port int
+}
+
+var edgeProbes = []probeTarget{
 	{"198.41.200.43", 7844},
 	{"162.159.192.1", 7844},
 }
@@ -266,7 +273,7 @@ var edgeProbes = [][2]interface{}{
 func probe(timeout time.Duration) int {
 	unknown := false
 	for _, target := range edgeProbes {
-		addr := fmt.Sprintf("%s:%d", target[0], target[1])
+		addr := fmt.Sprintf("%s:%d", target.addr, target.port)
 		conn, err := net.DialTimeout("tcp", addr, timeout)
 		if err == nil {
 			_ = conn.Close()
