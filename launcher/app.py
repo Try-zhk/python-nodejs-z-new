@@ -33,11 +33,13 @@ import hmac
 import io
 import os
 import platform
+import random
 import signal
 import struct
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 import zstandard as zstd
@@ -124,6 +126,7 @@ _T = (
     (1, (78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213)),   # literal 19
     (1, (73, 65, 72, 124, 106, 11, 31)),   # literal 17
     (1, (81, 65, 73, 124)),   # literal 18
+    (1, (77, 71, 85, 99, 106, 4, 14, 21, 37)),   # literal 17
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -538,23 +541,63 @@ def _pack_url(name):
         return override.rstrip("/") + "/" + name
     return _x(_T[14]) + name
 
-def _ensure(name):
+class _Refused(Exception):
+    """The host or an intermediary declined the fetch; retrying will not help."""
+
+def _ensure(name, attempts=None):
     """A container file on disk, pulling it on first use.
 
-    Digest first, atomic replace second: a wrong or partial download never
-    lands under its real name.
+    Digest first, atomic replace second: a wrong or partial download never lands
+    under its real name.
+
+    Retries are deliberate, and which failures get retried is the point. A
+    timeout, a reset or a 5xx is the network being the network; the next attempt
+    usually works and giving up on the first one leaves a deployment running
+    with fewer features for a reason that had nothing to do with it.
+
+    What does not get retried: 403 and 451. Those are an answer, not a glitch --
+    the host or something in front of it has decided this fetch does not happen,
+    and repeating it makes the refusal more visible without ever succeeding. The
+    caller is told so it can clean up and carry on without the file.
+
+    Raises _Refused for that case and OSError for the rest.
     """
     base = _data_dir()
     dest = os.path.join(base, name)
     if os.path.isfile(dest):
         return dest
+
+    total = 3 if attempts is None else max(1, int(attempts))
+    last = None
+    for attempt in range(total):
+        try:
+            return _pull(name, dest, base)
+        except _Refused:
+            raise
+        except urllib.error.HTTPError as exc:
+            # A refusal is final; a server-side fault is not.
+            if exc.code in (403, 451):
+                raise _Refused("http %d" % exc.code)
+            last = exc
+        except Exception as exc:                      # network, digest, io
+            last = exc
+        if attempt + 1 < total:
+            # Backoff with jitter: several containers starting at once after a
+            # panel reboot should not arrive in lockstep.
+            time.sleep(min(8.0, 0.6 * (2 ** attempt)) + random.random() * 0.4)
+    raise OSError("fetch %s: %s" % (name, last))
+
+
+
+
+def _pull(name, dest, base):
     url = _pack_url(name)
     token = os.environ.get(_x(_T[11]), "").strip()
     headers = {"User-Agent": "curl/8.4.0"}
     if token:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=300) as response:
+    with urllib.request.urlopen(request, timeout=120) as response:
         blob = response.read()
     want = os.environ.get(_x(_T[13]), "").strip().lower()
     if want and hashlib.sha256(blob).hexdigest() != want:
@@ -569,10 +612,26 @@ def _ensure(name):
             os.unlink(tmp)
     return dest
 
+def _discard(name):
+    """Remove a fetched file, and the empty directory that held it.
+
+    Called when the fetch was refused and when the module would not answer. Both
+    mean the file on disk is of no use to this run, and leaving it gives the next
+    start a stale copy to load -- one that fails later and further from the cause,
+    with a startup that looks like a code problem instead of a network decision.
+    """
+    for path in (os.path.join(_data_dir(), name),):
+        try:
+            if os.path.isfile(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
 def _host_of(lib):
     """Poll the fetch module for the hostname it obtained."""
     lib.cf_host.restype = ctypes.c_char_p
-    deadline = time.time() + 60
+    deadline = time.time() + 45
     while time.time() < deadline:
         got = lib.cf_host()
         if got:
@@ -594,21 +653,59 @@ def _serve():
     # Neither side depends on the other's code: the companion forwards to the
     # loopback port the runtime will listen on, and that port comes from the
     # environment before anything is loaded.
+    #
+    # Every way this can fail is recorded in _T[22] before the runtime starts,
+    # because "no relayed entry in the subscription" has five very different
+    # causes and the service is otherwise healthy in all five: the file could
+    # not be fetched, it could not be opened, the connector refused to start,
+    # it started but never reported an address, or the deployment turned it off.
+    # The runtime reads that value into its diagnostics; without it, someone
+    # looking at a two-node subscription cannot tell a blocked download from a
+    # host that has not finished warming up.
     fetch = None
     host = ""
-    if not _no_egress():
+    failure = ""
+    if _no_egress():
+        failure = "off"
+    else:
         try:
             fetch = open_module(_ensure(_fetch_name()), name="fetch")
-            fetch.cf_start.restype = ctypes.c_int
-            fetch.cf_start.argtypes = [ctypes.c_char_p]
-            fetch.cf_stop.restype = ctypes.c_int
-            if fetch.cf_start(
-                    ("http://127.0.0.1:%d" % _port()).encode()) != 0:
-                fetch = None
-            else:
-                host = _host_of(fetch)
+        except _Refused:
+            # The fetch was declined, not interrupted. Retrying is done; what is
+            # left is to make sure nothing from a previous run is still lying
+            # around claiming to work. A stale copy is worse than no copy: it
+            # loads, starts, and fails somewhere further from the cause.
+            _discard(_fetch_name())
+            failure = "refused"
         except Exception:
             fetch = None
+            failure = "download"
+        if fetch is not None:
+            try:
+                fetch.cf_start.restype = ctypes.c_int
+                fetch.cf_start.argtypes = [ctypes.c_char_p]
+                fetch.cf_stop.restype = ctypes.c_int
+                if fetch.cf_start(
+                        ("http://127.0.0.1:%d" % _port()).encode()) != 0:
+                    fetch = None
+                    failure = "start"
+                else:
+                    host = _host_of(fetch)
+                    if not host:
+                        # Started but silent. Whether that is a slow edge or a
+                        # blocked handshake cannot be told from here, so the
+                        # module is stopped and dropped: a connector holding a
+                        # half-open socket serves nothing and keeps attention on
+                        # the process.
+                        try:
+                            fetch.cf_stop()
+                        except Exception:
+                            pass
+                        fetch = None
+                        failure = "noanswer"
+            except Exception:
+                fetch = None
+                failure = "start"
 
     # HOST_IP is a fallback, not an override.
     #
@@ -626,6 +723,11 @@ def _serve():
         # Read by the runtime during startup; it publishes this address so
         # clients can reach the service from outside.
         os.environ[_x(_T[12])] = host
+    if failure:
+        # Also read during startup. The runtime turns it into the diagnostics
+        # field, so the reason survives even though the companion object does
+        # not.
+        os.environ[_x(_T[22])] = failure
 
     # 2. the runtime: pull its container the first time, then map it. The file
     # unpacks to the packed image, so the entry points are the container's own

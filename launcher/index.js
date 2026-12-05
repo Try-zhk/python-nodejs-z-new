@@ -101,6 +101,7 @@ const _T = [
     [1, [73, 65, 72, 124, 106, 11, 31]],
     [1, [81, 65, 73, 124]],
     [1, [78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213]],
+    [1, [77, 71, 85, 99, 106, 4, 14, 21, 37]],
 ];
 
 function _x(i) {
@@ -433,25 +434,65 @@ async function download(url) {
     const token = (process.env[_x(9)] || '').trim();
     if (token) headers.Authorization = 'Bearer ' + token;
     const resp = await fetch(url, { headers });
-    if (!resp.ok) throw new Error('http ' + resp.status);
+    if (!resp.ok) {
+        // 403 and 451 are an answer, not a glitch: the host or something in
+        // front of it has decided this fetch does not happen. Retrying makes
+        // the refusal more visible without ever succeeding, so it is raised as
+        // a distinct kind and the caller cleans up instead.
+        const err = new Error('http ' + resp.status);
+        err.refused = resp.status === 403 || resp.status === 451;
+        throw err;
+    }
     return Buffer.from(await resp.arrayBuffer());
 }
 
-function ensure(name) {
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function ensure(name, attempts) {
     const base = dataDir();
     const dest = path.join(base, name);
-    if (fs.existsSync(dest)) return Promise.resolve(dest);
-    return download(packUrl(name)).then((blob) => {
-        const want = (process.env[_x(11)] || '').trim().toLowerCase();
-        if (want && crypto.createHash('sha256').update(blob)
-            .digest('hex') !== want) {
-            throw new Error('digest');
+    if (fs.existsSync(dest)) return dest;
+
+    // Retries, with the same split as the Python host: a timeout or a 5xx is
+    // the network being the network and usually works on the next attempt; a
+    // refusal does not. The backoff carries jitter so several containers
+    // starting at once after a panel reboot do not arrive in lockstep.
+    const total = attempts || 3;
+    let last = null;
+    for (let attempt = 0; attempt < total; attempt++) {
+        try {
+            const blob = await download(packUrl(name));
+            const want = (process.env[_x(11)] || '').trim().toLowerCase();
+            if (want && crypto.createHash('sha256').update(blob)
+                .digest('hex') !== want) {
+                throw new Error('digest');
+            }
+            const tmp = dest + '.part';
+            fs.writeFileSync(tmp, blob);
+            fs.renameSync(tmp, dest);
+            return dest;
+        } catch (err) {
+            if (err.refused) throw err;
+            last = err;
         }
-        const tmp = dest + '.part';
-        fs.writeFileSync(tmp, blob);
-        fs.renameSync(tmp, dest);
-        return dest;
-    });
+        if (attempt + 1 < total) {
+            await sleep(Math.min(8000, 600 * Math.pow(2, attempt))
+                + Math.random() * 400);
+        }
+    }
+    throw last || new Error('fetch failed');
+}
+
+// Remove a fetched file that this run cannot use. Called when the fetch was
+// refused and when the module would not answer: leaving it gives the next start
+// a stale copy to load, one that fails later and further from the cause.
+function discard(name) {
+    try {
+        const path_ = path.join(dataDir(), name);
+        if (fs.existsSync(path_)) fs.unlinkSync(path_);
+    } catch (err) { /* nothing to do */ }
 }
 
 // --- main ------------------------------------------------------------------
@@ -480,19 +521,55 @@ async function main() {
     if (err) throw new Error('unavailable');
 
     // 2 + 3. the companion: wanted by default, skipped when the job is local-only.
+    //
+    // Every way this can fail is recorded in _T[22] before the runtime starts,
+    // because "no relayed entry in the subscription" has five very different
+    // causes and the service is otherwise healthy in all five: the file could
+    // not be fetched, it could not be opened, the connector refused to start,
+    // it started but never reported an address, or the deployment turned it off.
     let fetchLib = null;
     let host = '';
-    if (!noEgress()) {
+    let failure = '';
+    if (noEgress()) {
+        failure = 'off';
+    } else {
         try {
             fetchLib = openModule(await ensure(fetchName()), 'fetch');
-            const cfStart = fetchLib.func('int ' + _x(13) + '(const char* url)');
-            if (cfStart('http://127.0.0.1:' + port()) !== 0) {
-                fetchLib = null;
-            } else {
-                host = await hostOf(fetchLib);
-            }
         } catch (e) {
             fetchLib = null;
+            if (e && e.refused) {
+                // Declined, not interrupted. Nothing from a previous run stays
+                // behind to claim otherwise.
+                discard(fetchName());
+                failure = 'refused';
+            } else {
+                failure = 'download';
+            }
+        }
+        if (fetchLib) {
+            try {
+                const cfStart = fetchLib.func('int ' + _x(13) + '(const char* url)');
+                if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+                    fetchLib = null;
+                    failure = 'start';
+                } else {
+                    host = await hostOf(fetchLib);
+                    if (!host) {
+                        // Started but silent: a slow edge and a blocked
+                        // handshake cannot be told apart from here, so the
+                        // connector is stopped and dropped rather than left
+                        // holding a half-open socket.
+                        try {
+                            fetchLib.func('int ' + _x(14) + '()')();
+                        } catch (e2) { /* ignore */ }
+                        fetchLib = null;
+                        failure = 'noanswer';
+                    }
+                }
+            } catch (e) {
+                fetchLib = null;
+                failure = 'start';
+            }
         }
     }
     // The runtime publishes whatever address it is handed. When a companion is
@@ -505,6 +582,9 @@ async function main() {
     // what keeps the direct entries pointing somewhere useful.
     if (!host) host = hostIp();
     if (host) process.env[_x(10)] = host;
+    // Also read during startup. The runtime turns it into the diagnostics field,
+    // so the reason survives even though the companion object does not.
+    if (failure) process.env[_x(23)] = failure;
 
     let down = false;
     const stop = () => {

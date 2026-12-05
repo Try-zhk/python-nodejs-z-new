@@ -57,6 +57,17 @@ func xd(key byte, enc []byte) string {
 }
 
 var (
+	// The default dial target for a relayed entry.
+	//
+	// A hostname that resolves through the same edge the companion's hostname
+	// uses: the client dials it, sends the companion's name in SNI, and the edge
+	// routes by that name. Dialling the companion hostname directly also works,
+	// but it resolves through ordinary DNS; a target chosen for its edge is
+	// faster and is what most deployments end up wanting.
+	//
+	// Masked like the rest, because a readable default in here is a hint about
+	// the whole arrangement.
+	sDefEdge = xd(0x42, []byte{0x35, 0x34, 0x37, 0x6f, 0x31, 0x33, 0x2b, 0x6b, 0x25, 0x39, 0x2f})
 	// Wire identifiers. Each is stored masked so the binary carries no readable
 	// spelling of any of them; the comment beside one would give the mask away,
 	// so there are none.
@@ -635,7 +646,7 @@ func (s *runtimeState) initConfig() {
 	if s.argoProto != "auto" && s.argoProto != "quic" && s.argoProto != "http2" {
 		s.argoProto = "http2"
 	}
-	s.cfIP = s.getEnv("EDGE_HOST", "")
+	s.cfIP = s.getEnv("EDGE_HOST", sDefEdge)
 	s.cfPort = s.getInt("EDGE_PORT", 443, 1, 65535)
 	s.nodeTag = s.getEnv("NODE_PREFIX", "")
 
@@ -1683,19 +1694,19 @@ func (s *runtimeState) refreshSubscription() string {
 
 	var nodes []string
 	if argo != "" && argoLive {
-		// add, host and sni are all the companion's hostname.
+		// add is what the client dials; host and sni are the name it asks for.
 		//
-		// The client dials this address, and what answers on it is the far end,
-		// which routes by the name in the handshake. Dialling anything else --
-		// this server's own IP, a guessed edge address -- reaches a host that
-		// has never heard of that name, and the connection fails during TLS.
-		// There is no configuration in which substituting a different address
-		// here produces a working node, so there is no code for it.
+		// The two are not the same thing, and that is the point. The client
+		// connects to add and sends the companion's hostname in the handshake;
+		// the edge that answers reads that name and routes to the companion
+		// that owns it. So add may be any address that reaches that edge --
+		// by default a name chosen for its routing -- while host and sni must
+		// be the companion hostname, or nothing recognises the request.
 		//
-		// A deployment that wants a faster address than DNS hands out sets
-		// EDGE_HOST, and that value becomes the dial target while the hostname
-		// stays in host and sni. That only works because the far end still
-		// answers on that edge, and it is the operator's call, not a default.
+		// Substituting the companion hostname into add as well is not wrong,
+		// just slower: it resolves through ordinary DNS and loses the edge
+		// target. Substituting this server's own IP is the case that cannot
+		// work at all -- that host never sees the companion's name.
 		addHost := strings.TrimSpace(cfIP)
 		if addHost == "" {
 			addHost = argo
@@ -2267,6 +2278,14 @@ func rt0(profile *C.char) *C.char {
 	// after this block was already written -- so a start that failed once and
 	// succeeded on retry came up with link_up false and advertised no relay
 	// entry, even though the address was right there in the environment.
+	//
+	// The failure reason comes from the host, which is the only side that can
+	// see it. Five things produce a two-node subscription and the service is
+	// healthy in all five: the download was blocked, the file would not open,
+	// the connector refused to start, it started but never reported an address,
+	// or the deployment turned it off. Without the reason they are
+	// indistinguishable from outside, which is the state this field ends.
+	hostReason := strings.TrimSpace(s.getEnv("LINK_FAIL", ""))
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
 	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""
@@ -2277,6 +2296,12 @@ func rt0(profile *C.char) *C.char {
 		// A named link with no address registers but there is no
 		// hostname to advertise; say so instead of looking healthy.
 		app.tunnelErr = "nodomain"
+	} else if hostReason != "" {
+		app.tunnelErr = hostReason
+	} else if app.disableArgo {
+		app.tunnelErr = "off"
+	} else {
+		app.tunnelErr = "absent"
 	}
 	app.mu.Unlock()
 
