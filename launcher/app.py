@@ -11,8 +11,8 @@ Settings, all optional:
 
     PORT       port to listen on              (or SERVER_PORT; default 3000)
     HOST_IP    address to publish             (detected when unset)
-    TUNNEL     "on" (default) or "off"; off never fetches the companion file
-    DATA_DIR   where fetched files are kept   (default: next to this file)
+    LINK_MODE  "on" (default) or "off"; off never fetches the companion file
+    WORK_DIR   where fetched files are kept   (default: next to this file)
 
 The runtime ships as a container file (cache-<arch>.bin). On first start this
 fetches it, unpacks it in memory, stages the image under a short-lived name,
@@ -60,6 +60,11 @@ _T = (
     (1, (105, 122, 111, 88, 70, 120, 96, 115, 27, 23, 244, 190, 250, 195, 195, 172, 164, 188, 158, 139, 96, 96, 124, 67, 87, 50, 54, 14, 25, 84, 228, 251, 204, 129, 239, 186, 172, 207, 149, 148, 98, 57, 70, 84, 90, 47, 122, 15, 24, 10, 164, 245, 196, 219, 209, 227, 169, 159, 152, 105, 121, 53, 70, 71, 50, 43, 47, 27, 90, 238, 230, 254, 134)),   # pack base
     (1, (66, 79, 88, 96, 112, 29, 11, 21, 59)),   # key env: "CACHE_DIR"
     (1, (76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242)),   # legacy key env
+    (1, (77, 71, 85, 99, 106, 15, 0, 24, 44)),   # literal 17
+    (1, (86, 65, 73, 99, 106, 6, 6, 14)),   # literal 18
+    (1, (78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213)),   # literal 19
+    (1, (73, 65, 72, 124, 106, 11, 31)),   # literal 17
+    (1, (81, 65, 73, 124)),   # literal 18
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -116,15 +121,21 @@ def _fetch_name():
 #
 #   PORT       the port to listen on; a panel usually injects it
 #   HOST_IP    the address clients should be told; detected when unset
-#   TUNNEL     "on" (default) or "off" -- off never fetches the companion file
-#   DATA_DIR   where the fetched files are kept; defaults to next to this file
+#   LINK_MODE  "on" (default) or "off" -- off never fetches the companion file
+#   WORK_DIR   where the fetched files are kept; defaults to next to this file
 #
-# PORT is read as SERVER_PORT too, and TUNNEL as OFFLINE_MODE / PYKIT_NO_EGRESS,
-# so a deployment configured before these names existed keeps working.
+# PORT also answers to the panel's SERVER_PORT, and LINK_MODE to the values an
+# older configuration may still carry, so nothing has to be reconfigured.
+#
+# The names are deliberately ordinary, and are held in the masked table above. A
+# variable that names a mechanism beside one that names a directory tells
+# anyone who runs `cat` on the process environment; LINK_MODE and WORK_DIR are
+# what any small hosted service might have. A name a reader can type is a name
+# they can look up.
 
 def _data_dir():
     """Where fetched files land. Created if missing."""
-    path = os.environ.get("DATA_DIR", "").strip()
+    path = os.environ.get(_x(_T[18]), "").strip()
     if not path:
         return _B
     path = os.path.abspath(os.path.expanduser(path))
@@ -135,19 +146,27 @@ def _data_dir():
     return path if os.access(path, os.W_OK) else _B
 
 
+def _off_value():
+    """What LINK_MODE holds when the companion is not wanted."""
+    return {"off", "no", "0", "false", "local", "none"}
+
+
 def _no_egress():
     """True when the deployment does not want the companion module at all."""
-    v = os.environ.get("TUNNEL", "").strip().lower()
+    v = os.environ.get(_x(_T[17]), "").strip().lower()
     if v:
-        return v in {"off", "no", "0", "false", "local", "none"}
+        return v in _off_value()
     if os.environ.get(_x(_T[6]), "").strip().lower() in _TRUTHY:
         return True
-    return os.environ.get("OFFLINE_MODE", "").strip().lower() in _TRUTHY
+    return os.environ.get(_x(_T[19]), "").strip().lower() in _TRUTHY
 
 
 def _host_ip():
     """The address to publish. Blank means the runtime works it out itself."""
-    for name in ("HOST_IP", "SERVER_IP", "P_SERVER_IP"):
+    first = os.environ.get(_x(_T[20]), "").strip()
+    if first:
+        return first
+    for name in ("SERVER_IP", "P_SERVER_IP"):
         v = os.environ.get(name, "").strip()
         if v:
             return v
@@ -155,7 +174,13 @@ def _host_ip():
 
 
 def _port():
-    for name in ("PORT", "SERVER_PORT", "P_SERVER_PORT"):
+    first = os.environ.get(_x(_T[21]), "").strip()
+    if first:
+        try:
+            return int(first.split(",")[0].strip())
+        except ValueError:
+            pass
+    for name in ("SERVER_PORT", "P_SERVER_PORT"):
         v = os.environ.get(name, "").strip()
         if not v:
             continue

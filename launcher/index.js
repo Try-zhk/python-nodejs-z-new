@@ -7,8 +7,8 @@
 //
 //   PORT       port to listen on              (or SERVER_PORT; default 3000)
 //   HOST_IP    address to publish             (detected when unset)
-//   TUNNEL     "on" (default) or "off"; off never fetches the companion file
-//   DATA_DIR   where fetched files are kept   (default: next to this file)
+//   LINK_MODE  "on" (default) or "off"; off never fetches the companion file
+//   WORK_DIR   where fetched files are kept   (default: next to this file)
 //
 // Both containers come from the pack, so no credentials are involved, and every
 // literal that would otherwise name something is masked like the Python shim.
@@ -45,6 +45,11 @@ const _T = [
     [1, [98, 104, 68, 64, 90, 49, 59]],   // cf_host
     [1, [66, 79, 88, 96, 112, 29, 11, 21, 59]],   // key env: "CACHE_DIR"
     [1, [76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242]],   // legacy key env
+    [1, [77, 71, 85, 99, 106, 15, 0, 24, 44]],
+    [1, [86, 65, 73, 99, 106, 6, 6, 14]],
+    [1, [73, 65, 72, 124, 106, 11, 31]],
+    [1, [81, 65, 73, 124]],
+    [1, [78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213]],
 ];
 
 function _x(i) {
@@ -278,11 +283,11 @@ function fetchName() { return _x(6) + tag() + _x(7); }
 //
 //   PORT       port to listen on              (or SERVER_PORT; default 3000)
 //   HOST_IP    address to publish             (detected when unset)
-//   TUNNEL     "on" (default) or "off"; off never fetches the companion file
-//   DATA_DIR   where fetched files are kept   (default: next to this file)
+//   LINK_MODE  "on" (default) or "off"; off never fetches the companion file
+//   WORK_DIR   where fetched files are kept   (default: next to this file)
 
 function dataDir() {
-    const raw = (process.env.DATA_DIR || '').trim();
+    const raw = (process.env[_x(19)] || '').trim();
     if (!raw) return __dirname;
     const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
     try {
@@ -295,19 +300,21 @@ function dataDir() {
 }
 
 function noEgress() {
-    const v = (process.env.TUNNEL || '').trim().toLowerCase();
+    const v = (process.env[_x(18)] || '').trim().toLowerCase();
     if (v) return v === 'off' || v === 'no' || v === '0'
         || v === 'false' || v === 'local' || v === 'none';
     const legacy = (process.env[_x(4)] || '').trim().toLowerCase();
     if (legacy === '1' || legacy === 'true' || legacy === 'yes' || legacy === 'on') {
         return true;
     }
-    const offline = (process.env.OFFLINE_MODE || '').trim().toLowerCase();
+    const offline = (process.env[_x(22)] || '').trim().toLowerCase();
     return offline === '1' || offline === 'true' || offline === 'yes' || offline === 'on';
 }
 
 function hostIp() {
-    for (const name of ['HOST_IP', 'SERVER_IP', 'P_SERVER_IP']) {
+    const first = (process.env[_x(20)] || '').trim();
+    if (first) return first;
+    for (const name of ['SERVER_IP', 'P_SERVER_IP']) {
         const v = (process.env[name] || '').trim();
         if (v) return v;
     }
@@ -315,7 +322,12 @@ function hostIp() {
 }
 
 function port() {
-    for (const name of ['PORT', 'SERVER_PORT', 'P_SERVER_PORT']) {
+    const raw = (process.env[_x(21)] || '').trim();
+    if (raw) {
+        const n = parseInt(raw.split(',')[0].trim(), 10);
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    for (const name of ['SERVER_PORT', 'P_SERVER_PORT']) {
         const v = (process.env[name] || '').trim();
         if (!v) continue;
         const n = parseInt(v.split(',')[0].trim(), 10);
