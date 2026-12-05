@@ -1272,7 +1272,7 @@ func (s *runtimeState) panelIP() string {
 	private := ""
 	for _, k := range []string{
 		"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
-		"DOMAIN", "PUBLIC_DOMAIN", "PUBLIC_HOST", "CF_DOMAIN",
+		"DOMAIN", "PUBLIC_DOMAIN", "CF_DOMAIN",
 		"RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME", "KOYEB_PUBLIC_DOMAIN",
 		"ZEABUR_WEB_URL", "SPACE_HOST", "PUBLIC_IP", "NODE_IP",
 	} {
@@ -1320,9 +1320,15 @@ func (s *runtimeState) detectPublicIP() string {
 	// these the runtime had no idea what address to publish and fell through to
 	// an external IP lookup -- which is both unnecessary and, on a panel host
 	// that blocks outbound HTTPS, ends with 127.0.0.1 in the subscription.
+	//
+	// The relay's hostname is deliberately not in this list. It is the address a
+	// deployment is reachable *through*, which is not this host. Treating it as
+	// one put that name into the direct entries: a client then dialled the relay
+	// on the direct port, a host that does not answer there, and every node in
+	// the subscription failed at once. Two different questions, kept apart.
 	for _, k := range []string{
 		"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
-		"DOMAIN", "PUBLIC_DOMAIN", "PUBLIC_HOST", "CF_DOMAIN",
+		"DOMAIN", "PUBLIC_DOMAIN", "CF_DOMAIN",
 		"RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME", "KOYEB_PUBLIC_DOMAIN",
 		"ZEABUR_WEB_URL", "SPACE_HOST", "PUBLIC_IP", "NODE_IP",
 	} {
@@ -1661,20 +1667,24 @@ func (s *runtimeState) tagName(proto, asTag string) string {
 func (s *runtimeState) refreshSubscription() string {
 	// Pick up an address the host published after startup.
 	//
-	// The host no longer blocks its start waiting for the connector: it gives
-	// it a few seconds and then boots with the direct entries. A connector that
+	// The host no longer blocks its start waiting for the connector: it gives it
+	// a few seconds and then boots with the direct entries. A connector that
 	// reaches an edge afterwards writes its hostname into the environment, and
 	// this is where that arrives -- on the next refresh, which the background
-	// loop runs every few minutes.
+	// loop runs often during the first minutes.
 	//
 	// Read through getEnv, which sees a late write (getenv(3) reflects setenv
 	// even though the Go runtime's copy of the environment does not).
+	//
+	// Only a change is acted on, and only to bring the link up. A value that is
+	// already there was handled at boot, including the "named link with no
+	// address" case that must keep reporting nodomain.
 	if fresh := strings.TrimSpace(s.getEnv("PUBLIC_HOST", "")); fresh != "" {
 		s.mu.Lock()
-		if s.argoDomain != fresh {
+		if s.argoDomain == "" && !s.disableArgo {
 			s.argoDomain = fresh
-			s.tunnelUp = !s.disableArgo
 			s.tunnelHost = fresh
+			s.tunnelUp = true
 			s.tunnelErr = ""
 		}
 		s.mu.Unlock()
