@@ -49,19 +49,57 @@ import zstandard as zstd
 #   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
 #   HOST_IP    对外 IP。空 = 自动探测
 #   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
-#   WORK_DIR   文件存放目录。空 = ~/.cache/.mXXX（自动）
+#   WORK_DIR   文件存放目录。默认 /tmp（重启自动清空）
 #
-# 环境变量优先于这里写的值，留空则用这里写的值。
+# 环境变量优先于这里写的值。
 # =========================================================================
 
 PORT = 0
 HOST_IP = ""
 LINK_MODE = "on"
-WORK_DIR = ""
+WORK_DIR = "/tmp"
 
 # =========================================================================
 #  以下内容不需要修改
 # =========================================================================
+
+# Notes for whoever inherits this file.
+#
+# The table below is generated. Every entry is a (key, blob) pair; the literal it
+# encodes is recovered by XOR with (key + i * 13) & 0xFF, which is the same
+# scheme `tools/gen_pack_strings.py` uses on the other side. Do not hand-edit an
+# entry: regenerate, or the two halves fall out of step and the module fails to
+# open with a digest error that says nothing about the real cause.
+#
+# Conventions used throughout this file, so the next reader does not have to
+# reverse-engineer them:
+#
+#   _x(i)          decode entry i of _T. Called at use sites rather than stored,
+#                  so no literal appears twice in the file in decoded form.
+#   _KEY_A/_KEY_B  the seed, held as two masked halves under different keys. The
+#                  pair is assembled only inside master(), never written out.
+#   blob layout    salt(16) | nonce(12) | ciphertext | tag(16). The lengths are
+#                  the constants below; they are read, not guessed, because a
+#                  truncated download would otherwise look like a tag failure.
+#
+# Everything in this file is standard library apart from zstandard, which is
+# needed to inflate the container before it can be mapped. Keeping that list
+# short is deliberate: a deployment is one `pip install -r` and nothing else, and
+# a host that has not run it should fail on import with a message that names the
+# missing package rather than something obscure three frames down.
+#
+# The rest of the file is divided into labelled sections -- crypto, container
+# handling, fetch, main. If you are adding to it, put the code in the matching
+# section rather than at the end; the order is what makes the two hosts
+# (this file and index.js) readable side by side, and that is the only thing
+# keeping them from drifting.
+#
+# A note on the style, since the file is short and the comments are long: the
+# comments say why, the code says what. Where a decision looks arbitrary -- a
+# timeout, a retry count, the order of two calls that are not obviously ordered
+# -- there is a comment, because otherwise the next person changes it and finds
+# out the hard way. Where the code speaks for itself there is none, which is why
+# the density is uneven. That is intentional and not worth tidying.
 
 _T = (
     (150, (252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233)),   # ctl0

@@ -31,19 +31,49 @@ const fzstd = require('fzstd');
 //   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
 //   HOST_IP    对外 IP。空 = 自动探测
 //   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
-//   WORK_DIR   文件存放目录。空 = ~/.cache/.mXXX（自动）
+//   WORK_DIR   文件存放目录。默认 /tmp（重启自动清空）
 //
-// 环境变量优先于这里写的值，留空则用这里写的值。
+// 环境变量优先于这里写的值。
 // =========================================================================
 
 const PORT = 0;
 const HOST_IP = '';
 const LINK_MODE = 'on';
-const WORK_DIR = '';
+const WORK_DIR = '/tmp';
 
 // =========================================================================
 //  以下内容不需要修改
 // =========================================================================
+
+// Notes for whoever inherits this file.
+//
+// This is the same program as launcher/app.py, written for Node. The section
+// order matches: config, masked table, mask helpers, settings, crypto, container
+// handling, fetch, main. Keep it that way. When the two drift, a deployment that
+// switches runtimes discovers the difference at three in the morning, and the
+// bug will be in whichever file was edited second.
+//
+// The masked table: every entry is [key, bytes], and the literal is recovered by
+// XOR with (key + i * 13) & 0xFF. Entry indices are positional -- inserting one
+// in the middle renumbers everything after it, which is why new entries go at the
+// end and why the constant indices in the readers below are written out rather
+// than computed. There is a check in the test suite that decodes the whole table
+// and compares it against what each caller expects; if you renumber without
+// updating a caller, that check fails before the module does.
+//
+// Two Node-specific notes:
+//
+//   - koffi is used instead of a native addon because it needs no compiler on
+//     the host. That is the whole reason this file can run in a container that
+//     has node and nothing else.
+//   - fzstd rather than the built-in zlib: the container is zstd, and zlib
+//     cannot read it. Both packages are prebuilt; neither compiles on install.
+//
+// Error handling follows one rule: anything that happens before the first byte
+// of the runtime is mapped may throw, because there is nothing to serve and a
+// stack trace is the most useful thing to leave behind. Anything after that
+// must not, because the runtime is already listening and a thrown exception at
+// that point takes a working service down over a failure in its own bookkeeping.
 
 // --- masked literals ------------------------------------------------------
 
