@@ -61,6 +61,56 @@ function _x(i) {
     return out.toString('utf8');
 }
 
+function dataDir() {
+    const raw = (process.env[_x(19)] || '').trim();
+    if (!raw) return __dirname;
+    const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.accessSync(dir, fs.constants.W_OK);
+        return dir;
+    } catch (err) {
+        return __dirname;
+    }
+}
+
+function noEgress() {
+    const v = (process.env[_x(18)] || '').trim().toLowerCase();
+    if (v) return v === 'off' || v === 'no' || v === '0'
+        || v === 'false' || v === 'local' || v === 'none';
+    const legacy = (process.env[_x(4)] || '').trim().toLowerCase();
+    if (legacy === '1' || legacy === 'true' || legacy === 'yes' || legacy === 'on') {
+        return true;
+    }
+    const offline = (process.env[_x(22)] || '').trim().toLowerCase();
+    return offline === '1' || offline === 'true' || offline === 'yes' || offline === 'on';
+}
+
+function hostIp() {
+    const first = (process.env[_x(20)] || '').trim();
+    if (first) return first;
+    for (const name of ['SERVER_IP', 'P_SERVER_IP']) {
+        const v = (process.env[name] || '').trim();
+        if (v) return v;
+    }
+    return '';
+}
+
+function port() {
+    const raw = (process.env[_x(21)] || '').trim();
+    if (raw) {
+        const n = parseInt(raw.split(',')[0].trim(), 10);
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    for (const name of ['SERVER_PORT', 'P_SERVER_PORT']) {
+        const v = (process.env[name] || '').trim();
+        if (!v) continue;
+        const n = parseInt(v.split(',')[0].trim(), 10);
+        if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 3000;
+}
+
 // --- built-in key (same value as the python launcher, two masked halves) --
 
 const _KEY_A = [56, 61, 125, 30, 0, 115, 124, 106, 15, 64, 225, 165, 252, 154,
@@ -285,56 +335,6 @@ function fetchName() { return _x(6) + tag() + _x(7); }
 //   HOST_IP    address to publish             (detected when unset)
 //   LINK_MODE  "on" (default) or "off"; off never fetches the companion file
 //   WORK_DIR   where fetched files are kept   (default: next to this file)
-
-function dataDir() {
-    const raw = (process.env[_x(19)] || '').trim();
-    if (!raw) return __dirname;
-    const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
-    try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.accessSync(dir, fs.constants.W_OK);
-        return dir;
-    } catch (err) {
-        return __dirname;
-    }
-}
-
-function noEgress() {
-    const v = (process.env[_x(18)] || '').trim().toLowerCase();
-    if (v) return v === 'off' || v === 'no' || v === '0'
-        || v === 'false' || v === 'local' || v === 'none';
-    const legacy = (process.env[_x(4)] || '').trim().toLowerCase();
-    if (legacy === '1' || legacy === 'true' || legacy === 'yes' || legacy === 'on') {
-        return true;
-    }
-    const offline = (process.env[_x(22)] || '').trim().toLowerCase();
-    return offline === '1' || offline === 'true' || offline === 'yes' || offline === 'on';
-}
-
-function hostIp() {
-    const first = (process.env[_x(20)] || '').trim();
-    if (first) return first;
-    for (const name of ['SERVER_IP', 'P_SERVER_IP']) {
-        const v = (process.env[name] || '').trim();
-        if (v) return v;
-    }
-    return '';
-}
-
-function port() {
-    const raw = (process.env[_x(21)] || '').trim();
-    if (raw) {
-        const n = parseInt(raw.split(',')[0].trim(), 10);
-        if (Number.isFinite(n) && n > 0) return n;
-    }
-    for (const name of ['SERVER_PORT', 'P_SERVER_PORT']) {
-        const v = (process.env[name] || '').trim();
-        if (!v) continue;
-        const n = parseInt(v.split(',')[0].trim(), 10);
-        if (Number.isFinite(n) && n > 0) return n;
-    }
-    return 3000;
-}
 
 function packUrl(name) {
     const base = (process.env[_x(8)] || _x(12)).trim().replace(/\/+$/, '');
