@@ -102,6 +102,8 @@ const _T = [
     [1, [81, 65, 73, 124]],
     [1, [78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213]],
     [1, [77, 71, 85, 99, 106, 4, 14, 21, 37]],
+    [1, [98, 104, 68, 88, 71, 45, 45, 57]],
+    [1, [98, 104, 68, 91, 65, 35, 59, 57]],
 ];
 
 function _x(i) {
@@ -495,6 +497,7 @@ function discard(name) {
     } catch (err) { /* nothing to do */ }
 }
 
+
 // --- main ------------------------------------------------------------------
 
 function hostOf(lib) {
@@ -544,6 +547,19 @@ async function main() {
                 failure = 'refused';
             } else {
                 failure = 'download';
+            }
+        }
+        if (fetchLib) {
+            try {
+                // The module decides whether the network allows a link at all;
+                // it owns that question and the addresses behind it.
+                const cfProbe = fetchLib.func('int ' + _x(24) + '(int timeoutMs)');
+                if (cfProbe(4000) === 0) {
+                    failure = 'blocked';
+                    fetchLib = null;
+                }
+            } catch (e) {
+                // No probe in this build: carry on and let the connector answer.
             }
         }
         if (fetchLib) {

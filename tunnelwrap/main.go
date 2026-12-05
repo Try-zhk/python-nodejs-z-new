@@ -7,13 +7,17 @@ import "C"
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"regexp"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
@@ -43,6 +47,10 @@ func init() {
 var (
 	mu      sync.Mutex
 	running bool
+	// started is true once start() has been called and not yet stopped, even if
+	// the connector has since died. It is what lets cf_state tell "never asked"
+	// apart from "asked and it went away".
+	started bool
 	quit    chan struct{}
 
 	hostMu   sync.Mutex
@@ -95,6 +103,7 @@ func start(localURL string) int {
 	go func() { _ = app.Run(args) }()
 
 	running = true
+	started = true
 	return 0
 }
 
@@ -199,6 +208,7 @@ func cf_stop() C.int {
 	close(quit)
 	quit = nil
 	running = false
+	started = false
 
 	// Put the host's own descriptors back.
 	//
@@ -226,6 +236,93 @@ func cf_host() *C.char {
 		return nil
 	}
 	return C.CString(h)
+}
+
+// --- reachability ---------------------------------------------------------
+//
+// The connector talks to the far end on one TCP port, and a host that filters it
+// outbound cannot open a link however long it waits. That filter is the most
+// common way a shared platform disables this feature, and it is invisible from
+// the inside: the connector starts, reports nothing, and looks exactly like a
+// slow edge.
+//
+// A plain TCP connect tells the two apart in seconds and looks like nothing in
+// particular -- one handshake to an address the host has no relationship with,
+// which is what any client does before it sends anything. Two targets, because
+// one address being down is not a blocked port.
+//
+// This belongs here rather than in the host: it is a question about the
+// connector's own network path, and the host should not have to know which port
+// that is, or which addresses answer on it.
+
+var edgeProbes = [][2]interface{}{
+	{"198.41.200.43", 7844},
+	{"162.159.192.1", 7844},
+}
+
+// probe reports 1 when some edge accepts a connection, 0 when none does, and 2
+// when it cannot tell (no DNS, so the answer is about the resolver, not the
+// port).
+func probe(timeout time.Duration) int {
+	unknown := false
+	for _, target := range edgeProbes {
+		addr := fmt.Sprintf("%s:%d", target[0], target[1])
+		conn, err := net.DialTimeout("tcp", addr, timeout)
+		if err == nil {
+			_ = conn.Close()
+			return 1
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			unknown = true
+		}
+	}
+	if unknown {
+		return 2
+	}
+	return 0
+}
+
+//export cf_probe
+func cf_probe(timeoutMs C.int) C.int {
+	ms := time.Duration(timeoutMs)
+	if ms <= 0 {
+		ms = 4000
+	}
+	return C.int(probe(ms * time.Millisecond))
+}
+
+// cf_state answers "why is there no relayed entry" in one word.
+//
+// The host sees a subscription with two entries and nothing else; the reasons
+// behind that are several and only this module can tell them apart. Handing back
+// a short word keeps the host out of the diagnosis and keeps the vocabulary in
+// one place.
+//
+//export cf_state
+func cf_state() *C.char {
+	return C.CString(state())
+}
+
+// state is cf_state without the C string, so it can be tested.
+func state() string {
+	mu.Lock()
+	runningNow := running
+	wasStarted := started
+	mu.Unlock()
+	hostMu.Lock()
+	h := hostname
+	hostMu.Unlock()
+	switch {
+	case runningNow && h != "":
+		return "up"
+	case runningNow:
+		return "noanswer"
+	case wasStarted:
+		return "stopped"
+	default:
+		return "idle"
+	}
 }
 
 func main() {

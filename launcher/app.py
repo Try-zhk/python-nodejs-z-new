@@ -682,6 +682,18 @@ def _serve():
             failure = "download"
         if fetch is not None:
             try:
+                # The module decides whether the network allows a link at all;
+                # it owns that question and the addresses behind it.
+                fetch.cf_probe.restype = ctypes.c_int
+                fetch.cf_probe.argtypes = [ctypes.c_int]
+                if fetch.cf_probe(4000) == 0:
+                    failure = "blocked"
+                    fetch = None
+            except Exception:
+                # No probe in this build: carry on and let the connector answer.
+                pass
+        if fetch is not None:
+            try:
                 fetch.cf_start.restype = ctypes.c_int
                 fetch.cf_start.argtypes = [ctypes.c_char_p]
                 fetch.cf_stop.restype = ctypes.c_int
@@ -693,8 +705,8 @@ def _serve():
                     host = _host_of(fetch)
                     if not host:
                         # Started but silent. Whether that is a slow edge or a
-                        # blocked handshake cannot be told from here, so the
-                        # module is stopped and dropped: a connector holding a
+                        # blocked handshake cannot be told from outside, so the
+                        # connector is stopped and dropped: one holding a
                         # half-open socket serves nothing and keeps attention on
                         # the process.
                         try:
