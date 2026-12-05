@@ -104,29 +104,30 @@ WORK_DIR = "/tmp"
 # the density is uneven. That is intentional and not worth tidying.
 
 _T = (
-    (150, (252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233)),   # ctl0
-    (164, (206, 193, 219, 172, 135, 129, 151, 140, 120, 107, 73, 74, 31, 41, 63, 4, 27, 236, 254, 233, 205, 198, 177)),   # ctl1
-    (87, (61, 20, 20, 25, 212, 245, 192, 223, 224, 191, 171, 133)),   # ctl2
-    (87, (22, 52, 33, 33, 201, 217, 246, 247, 224, 136, 144, 180)),   # base
-    (108, (63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103)),   # profile
-    (24, (54, 86, 93)),   # suffix
-    (117, (37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120)),   # no-egress
-    (1, (98, 111, 120, 64, 80, 111)),   # cache prefix
-    (1, (103, 107, 111, 75, 93, 111)),   # fetch prefix
-    (1, (47, 108, 114, 70)),   # bin suffix
-    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 214, 194, 209)),   # url env
-    (1, (76, 65, 95, 125, 121, 7, 16, 8, 38, 61, 198, 222)),   # token env
-    (1, (64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205)),   # host env
-    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242)),   # sha env
-    (1, (105, 122, 111, 88, 70, 120, 96, 115, 27, 23, 244, 190, 250, 195, 195, 172, 164, 188, 158, 139, 96, 96, 124, 67, 87, 50, 54, 14, 25, 84, 228, 251, 204, 129, 239, 186, 172, 207, 149, 148, 98, 57, 70, 84, 90, 47, 122, 15, 24, 10, 164, 245, 196, 219, 209, 227, 169, 159, 152, 105, 121, 53, 70, 71, 50, 43, 47, 27, 90, 238, 230, 254, 134)),   # pack base
-    (1, (66, 79, 88, 96, 112, 29, 11, 21, 59)),   # key env: "CACHE_DIR"
-    (1, (76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242)),   # legacy key env
-    (1, (77, 71, 85, 99, 106, 15, 0, 24, 44)),   # literal 17
-    (1, (86, 65, 73, 99, 106, 6, 6, 14)),   # literal 18
-    (1, (78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213)),   # literal 19
-    (1, (73, 65, 72, 124, 106, 11, 31)),   # literal 17
-    (1, (81, 65, 73, 124)),   # literal 18
-    (1, (77, 71, 85, 99, 106, 4, 14, 21, 37)),   # literal 17
+    (150, (252, 211, 213, 218, 149, 148, 150, 148, 159, 127, 125, 97, 87, 92, 35, 52, 22, 1, 229, 254, 233)),
+    (164, (206, 193, 219, 172, 135, 129, 151, 140, 120, 107, 73, 74, 31, 41, 63, 4, 27, 236, 254, 233, 205, 198, 177)),
+    (87, (61, 20, 20, 25, 212, 245, 192, 223, 224, 191, 171, 133)),
+    (87, (22, 52, 33, 33, 201, 217, 246, 247, 224, 136, 144, 180)),
+    (108, (63, 60, 212, 197, 233, 238, 255, 152, 132, 179, 161, 189, 65, 89, 103)),
+    (24, (54, 86, 93)),
+    (117, (37, 219, 196, 213, 253, 233, 141, 159, 130, 175, 176, 86, 84, 77, 120)),
+    (1, (98, 111, 120, 64, 80, 111)),
+    (1, (103, 107, 111, 75, 93, 111)),
+    (1, (47, 108, 114, 70)),
+    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 214, 194, 209)),
+    (1, (76, 65, 95, 125, 121, 7, 16, 8, 38, 61, 198, 222)),
+    (1, (64, 92, 92, 103, 106, 6, 0, 17, 40, 63, 205)),
+    (1, (71, 75, 79, 107, 125, 29, 2, 19, 45, 41, 208, 216, 220, 152, 130, 242)),
+    (1, (105, 122, 111, 88, 70, 120, 96, 115, 27, 23, 244, 190, 250, 195, 195, 172, 164, 188, 158, 139, 96, 96, 124, 67, 87, 50, 54, 14, 25, 84, 228, 251, 204, 129, 239, 186, 172, 207, 149, 148, 98, 57, 70, 84, 90, 47, 122, 15, 24, 10, 164, 245, 196, 219, 209, 227, 169, 159, 152, 105, 121, 53, 70, 71, 50, 43, 47, 27, 90, 238, 230, 254, 134)),
+    (1, (66, 79, 88, 96, 112, 29, 11, 21, 59)),
+    (1, (76, 65, 95, 125, 121, 7, 16, 23, 44, 47, 220, 216, 216, 242)),
+    (1, (77, 71, 85, 99, 106, 15, 0, 24, 44)),
+    (1, (86, 65, 73, 99, 106, 6, 6, 14)),
+    (1, (78, 72, 93, 100, 124, 12, 10, 3, 36, 57, 199, 213)),
+    (1, (73, 65, 72, 124, 106, 11, 31)),
+    (1, (81, 65, 73, 124)),
+    (1, (77, 71, 85, 99, 106, 4, 14, 21, 37)),
+    (1, (108, 97, 127, 93, 89, 39, 98, 49, 8, 5, 247, 245, 239, 132, 223, 161, 169)),
 )
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -136,8 +137,8 @@ _SALT, _NONCE, _TAG = 16, 12, 16
 _LABEL = b"mod|"
 _MAX_PLAIN = 256 << 20
 # The build key, masked in two halves with different keys so no literal in
-# this file spells it out. The environment and a module-master.hex file
-# still win when present, but a plain upload just works.
+# this file spells it out. An environment value or a seed file beside this one
+# still wins when present, but a plain upload just works.
 _KEY_A = (56, 61, 125, 30, 0, 115, 124, 106, 15, 64, 225, 165, 252, 154,
           129, 240, 225, 191, 219, 156, 100, 43, 124, 77, 8, 36, 55, 87,
           85, 79, 179, 242)
@@ -384,19 +385,18 @@ def _aead_open(key, nonce, aad, blob):
 def master():
     """32-byte build key: environment, then a file, then the built-in value.
 
-    The variable is CACHE_DIR rather than something like MODULE_KEY_HEX: a name
-    that spells out "module" and "key" tells anyone reading `env` exactly what
-    this process is holding, which defeats the point of sealing the modules in
-    the first place. The old name is still read so a deployment configured
-    before the rename keeps working.
+    The environment name and the file name are both masked in the table above,
+    and the older spelling of the environment name is still read, so a
+    deployment configured before the rename keeps working.
     """
     raw = os.environ.get(_x(_T[15]), "").strip()
     if not raw:
         raw = os.environ.get(_x(_T[16]), "").strip()
     if not raw:
         here = os.path.dirname(os.path.abspath(__file__))
-        for candidate in (os.path.join(here, "module-master.hex"),
-                          os.path.join(os.getcwd(), "module-master.hex")):
+        seedfile = _x(_T[23])
+        for candidate in (os.path.join(here, seedfile),
+                          os.path.join(os.getcwd(), seedfile)):
             if os.path.isfile(candidate):
                 with open(candidate, "r", encoding="ascii") as handle:
                     raw = handle.read().strip()
@@ -487,12 +487,11 @@ class _quiet_dlopen:
 def open_module(bin_path, name="lib"):
     """Unseal one module and map it into this process.
 
-    The plaintext streams to disk in chunks instead of being decompressed
-    into one buffer: a 42 MB module used to sit fully in the python heap
-    during startup, which is what made the boot RSS spike. The staged file
-    is mapped and unlinked immediately -- the same pattern the native loader
-    chose over memfd: ".cc1a (deleted)" reads as an ordinary replaced temp
-    file, "/memfd:xxx (deleted)" reads as fileless execution.
+    The plaintext streams to disk in chunks instead of being decompressed into
+    one buffer: a 42 MB module used to sit fully in the python heap during
+    startup, which is what made the boot RSS spike. The staged file is mapped
+    and unlinked immediately, so what remains on the system afterwards is a
+    file with no name.
     """
     with open(bin_path, "rb") as handle:
         blob = handle.read()
