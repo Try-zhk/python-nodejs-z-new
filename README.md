@@ -202,22 +202,62 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 
 ## 核心特性
 
-* **跨语言 C-ABI**
-  * 核心编译为 `c-shared`，loader 只导出 `rt_boot` / `rt_halt` / `rt_info` / `rt_flags`。
-  * 一个 `.so` 通吃 **Python 3.7 ～ 3.14+**（内置 `ctypes`）与 **Node.js 16 ～ 22+**（`koffi`）。
+* **跨语言 C-ABI，两个独立模块**
+  * 核心（`cache-<arch>.bin`）编译为 `c-shared`，loader 只导出四个 `jpeg_*` 名字，内部转到
+    `rt0` / `rt1` / `rt2`；隧道（`fetch-<arch>.bin`）是独立 Go 模块，导出 `cf_start` /
+    `cf_stop` / `cf_host` / `cf_probe` / `cf_state`。
+  * 两个模块都通吃 **Python 3.7 ～ 3.14+**（内置 `ctypes`）与 **Node.js 16 ～ 22+**（`koffi`）。
+  * 模块之间不互相启动：启动器先映射隧道、再映射核心，缺一个另一个照常工作。
 * **单端口多协议复用**
   * 主端口同时承载：TCP 伪装站点与订阅接口（HTTP）、VLESS-REALITY（6 字节 `ClientHello` 探测透明分流）、Hysteria2（同端口 UDP）。
-* **Argo 隧道（外部进程实现）**
+  * 隧道转发回来的 WebSocket 升级（`/ws`）在主端口上被识别，转给只监听回环的 vmess 入站。
+* **Argo 隧道（编译进模块，不下载二进制）**
   * 固定 Token 隧道与免配置临时隧道都支持，**不依赖任何 sing-box 构建标签**。
-  * 详见下文《Argo 隧道》。
+  * 详见下文《Argo 隧道》与《模块与数据流》。
 * **全链路自愈**
-  * 隧道进程退出自动重连并指数退避；创建被限流（429）时退避 5 分钟，不刷日志。
-  * 引擎启动失败回滚状态，`rt_boot` 可以重试，不会出现「声称成功但没监听」。
-  * 订阅只在隧道**真的连上**时才下发节点。
+  * 隧道模块退出会在 `cf_state()` 里报 `stopped`；引擎启动失败回滚状态，`rt0` 可以重试，
+    不会出现「声称成功但没监听」。
+  * 订阅只在隧道**真的拿到域名**时才下发 vmess；域名晚到时由启动器补交、核心在下一次刷新采纳。
 * **仿 Web 前端**
   * 非代理 HTTP 请求回落到内置的 *Kestrel Studio* 页面，响应头伪装 `Server: nginx/1.24.0`；可用根目录 `index.html` 覆盖。
 * **持久化派生身份**
   * UUID 基于容器特征派生或从 `config.env` 读取，持久化在运行目录，重启后节点配置不变。
+
+---
+
+## 模块与数据流
+
+运行时有**两个互不依赖的模块**，都密封成 `.bin`，由启动器在同一进程里映射：
+
+| 模块 | 文件 | 负责 | 入口 |
+|---|---|---|---|
+| 核心 | `cache-<arch>.bin` | VLESS-REALITY / Hysteria2 监听、单端口复用、伪装站点、订阅、Telegram | `rt0` / `rt1` / `rt2`（loader 外面是 `jpeg_*`） |
+| 隧道 | `fetch-<arch>.bin` | Cloudflare 连接器（quick / fixed） | `cf_start` / `cf_stop` / `cf_host` / `cf_probe` / `cf_state` |
+
+```
+启动器
+  ├─ 拉 cache / fetch（并行）
+  ├─ 映射 fetch → cf_start("http://127.0.0.1:<主端口>")
+  │     └─ 连接器把公网请求转发到主端口
+  ├─ 映射 cache → rt0()
+  └─ 后台线程轮询 cf_host()，拿到域名后写进环境变量
+```
+
+**为什么隧道源站是主端口，而不是 vmess 的监听端口。** vmess+ws 入站只监听回环上的随机端口，
+主端口才是对外的那一个。转回来的请求是普通 HTTP，所以核心在多路复用器/前端这一层识别
+`Upgrade: websocket` + `/ws`，再把这条连接原样交给 vmess 入站（`serveRelay`）。
+少了这一步，连接器会把 `/ws` 交给伪装站点、拿到 404，表现就是「vmess 有节点，连上却不通」。
+
+**模块间唯一的契约是环境变量**，且只有两项：
+
+| 变量 | 含义 |
+|---|---|
+| `PUBLIC_HOST`（旧名 `ARGO_DOMAIN`） | 隧道公开域名。**只能是域名**；写成 IP 会被核心丢弃 |
+| `TUNNEL_SECRET`（旧名 `ARGO_AUTH`） | 固定隧道 token；留空即临时隧道 |
+
+隧道模块启动时自己读 `TUNNEL_SECRET` / `PUBLIC_HOST` / `CDN_PROTOCOL`，不再靠核心转交；
+核心只在每次生成订阅时读 `PUBLIC_HOST`。域名晚到时，启动器写环境变量、核心下一次刷新采纳
+（`link.go`：`adoptRelayHost`），并且会**替换**旧值而不是只填空位。
 
 ---
 
@@ -234,6 +274,8 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 | 运行时 | 内存内三层解码 + zstd 展开，写入 seal 后的 memfd 再 `dlopen` | 不落盘；memfd 用伪装成常见库的名字；失败才回退 tmpfs |
 | 节点文件 | 默认 `.tmp/session.tmp`，固定 180 秒，到期后订阅请求不重建 | 只有进程重启才重新生成 |
 | 地区标签 | 节点标题使用国家/地区代码前缀，如 `US-VMESS` | 自动查询失败保留协议名；手动 `AS_TAG` 覆盖 |
+| 模块拆分 | 隧道改为独立模块（`fetch-*.bin`），核心只留直连与复用；链接状态收敛到 `link.go` | 两个模块互不启动；核心不再监管子进程 |
+| 链路修正 | 隧道域名单独占一个变量、只接受域名；晚到域名在下一次刷新采纳；主端口转发 `/ws` | 修掉「三节点全不通」与「vmess 连上没流量」两类失败 |
 
 经验教训：
 
@@ -245,6 +287,10 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 * memfd seal 只防写不防读；root/宿主机仍能读进程内存，每构建内嵌的 key 只抬高逆向下限，不是密钥保护方案。
 * 反调试门禁只对“调试器/注入”证据生效；虚拟化和小机器只记录不拦截，否则真机会被自己打死。
 * aarch64 自测偶发卡住先取消重跑；发布前必须等 crypto / pack / e2e 全部 job 绿。
+* **地址和域名是两个问题，不能共用一个变量。** 直连节点用服务器地址，隧道节点用隧道域名；
+  任一变量被写错一次，三个节点可能同时失效，而且日志看起来一切正常。
+* **「填了空位」不是更新。** 晚到的值必须能覆盖旧值，否则一次错误的早期写入会永久挡住后来到达的正确域名。
+* **多模块时，谁先读环境变量谁先启动。** 核心启动后会清环境块，隧道模块必须已经读过 token/域名。
 
 ---
 
@@ -268,25 +314,32 @@ sing-box 从 v1.14 起确实有 `type: "cloudflared"` 入站（需 `-tags with_c
 | 官方 client，`--protocol http2` | `Registered tunnel connection ... protocol=http2`，公网 200 |
 | sing-box `cloudflared` 入站 | 4 条连接均 connected，无 registered，公网 503 |
 
-所以本项目的隧道**一律由 Cloudflare 官方客户端以子进程方式运行**，核心库不链接任何隧道代码。
+所以本项目的隧道**一律由 Cloudflare 官方客户端承担**，但它不再以子进程运行，也不是下载来的
+二进制：`tunnelwrap/` 直接链接 cloudflared 的 Go 库，编译成 `fetch-<arch>.bin`，由启动器映射进
+进程。核心库仍然不链接任何隧道代码。
 
 ### 两种模式
 
-| 模式 | 触发条件 | 谁来起客户端 |
+| 模式 | 触发条件 | 模块怎么起 |
 |---|---|---|
-| `fixed` | 配置了 `TUNNEL_SECRET` | 启动器加载 `fetch-<arch>.bin` 模块，hostname 由运维在 Zero Trust 里配置 |
-| `quick` | 未配置 `TUNNEL_SECRET` | 启动器加载同一模块，hostname 由模块自己拿到 |
+| `fixed` | `TUNNEL_SECRET` 非空 | `cf_start()` 里走 `tunnel run`，token 放进 `TUNNEL_TOKEN` 环境变量（不进 argv）；域名取 `PUBLIC_HOST` |
+| `quick` | `TUNNEL_SECRET` 为空 | `cf_start()` 里走 `--url <源站>`，模块从客户端输出里解析 `trycloudflare.com` 域名，`cf_host()` 返回 |
 
-* 客户端**不在这个库里**。它是一个独立的密封模块（`fetch-<arch>.bin`，由 `tunnelwrap/` 编译），
-  启动器在调用 `jpeg_CreateDecompress()` **之前**就把它起来，拿到 hostname 后写进
-  `PUBLIC_HOST` 环境变量。
-* 核心只消费结果：启动时读 `PUBLIC_HOST`，非空即认为隧道在线，订阅里据此下发 vmess 节点。
+* 客户端**不在核心里**。它是独立的密封模块（`fetch-<arch>.bin`），启动器在调用核心的
+  `jpeg_CreateDecompress()` **之前**就把它起来。先隧道后核心是刻意的：模块启动时要读 token、
+  域名和协议，而核心启动完成后会把环境变量块清零（`ENV_HARDEN=1` 时）。
+* 核心只消费结果：每次生成订阅时读 `PUBLIC_HOST`，非空即认为隧道在线，订阅里据此下发 vmess。
   核心**不下载、不密封、不 `execve`、不监管**任何子进程。
-* 不想要隧道就不起这个模块：核心看到 `PUBLIC_HOST` 为空，订阅只带直连节点。
-* `fixed` 且有 `TUNNEL_SECRET` 但没给 `PUBLIC_HOST` 时，`service_diag()` 的 `tunnel_err`
+* 不想要隧道就不起这个模块（`LINK_MODE=off` / `PYKIT_NO_EGRESS=1`）：核心看到 `PUBLIC_HOST`
+  为空，订阅只带直连节点。
+* 域名晚到也没关系：启动器只等几秒，之后由后台线程把 `cf_host()` 的结果写进环境变量，核心在
+  下一次刷新时采纳（`adoptRelayHost`）。**只有域名会写进去，服务器 IP 永远不会。**
+* `fixed` 且有 `TUNNEL_SECRET` 但没给 `PUBLIC_HOST` 时，`jpeg_mem_src()` 的 `uplink_err`
   会是 `nodomain`，而不是让服务看起来「健康但没有节点」。
+* `cf_state()` 的四种返回值：`up`（在线且有域名）、`noanswer`（在跑但还没拿到域名）、
+  `stopped`（启动过、客户端已退出）、`idle`（从未启动）。
 
-> **协议固定 http2。** 多数容器/免费 PaaS 屏蔽出站 UDP 7844，`auto` 每次都要先等 QUIC 握手超时
+> **默认协议 http2。** 多数容器/免费 PaaS 屏蔽出站 UDP 7844，`auto` 每次都要先等 QUIC 握手超时
 > 才降级，隧道上线明显变慢甚至反复重连。需要时可用 `CDN_PROTOCOL=quic` 覆盖。
 
 ### 隐蔽性处理
@@ -464,7 +517,7 @@ enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
 | 变量 | 说明 |
 |---|---|
 | `TUNNEL_SECRET` | 固定隧道 token；留空则用临时隧道 |
-| `PUBLIC_HOST` | 固定隧道的公开域名（模式 `fixed` 必填） |
+| `PUBLIC_HOST` | 隧道公开域名（固定隧道必填；临时隧道由模块自动写入）。**只能是域名**，写成 IP 会被忽略 |
 | `CDN_PROTOCOL` | `http2`（默认）/ `quic` / `auto` |
 | `OFFLINE_MODE` | `true` 关闭隧道 |
 | `TUNNEL_BIN` | 已废弃：客户端是模块，没有可替换的二进制。设了也不报错 |
@@ -484,7 +537,7 @@ enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
 | `EXPORT_TTL` | 节点文件保留秒数，默认 `180`；首次生成后固定到期删除，订阅请求不会重建，重启进程才会重新生成 |
 | `AS_TAG` | 节点标题的地区覆盖；默认自动查询 IP 的国家代码（如 `US`）；`0` 关闭，也可填 `US` 或 `example.com-US` 固定地区 |
 | `FORCE_UDP` | `1` 跳过出站 UDP 探测（默认即使探测失败也照常下发 hysteria2） |
-| `TUNNEL_PROXY` | 隧道出站代理，如 `http://user:pass@host:port`（一次设齐 HTTPS/HTTP/ALL_PROXY） |
+| `TUNNEL_PROXY` | 出站代理，如 `http://user:pass@host:port`（一次设齐 HTTPS/HTTP/ALL_PROXY）。模块架构下作用于**整个进程**，包括核心的 IP 探测与通知 |
 | `CONN_LIMIT` | 并发连接上限，默认 `256`；满载时回 503 而不是无限排队 |
 | `SERVER_IP` / `P_SERVER_IP` | 面板分配的公网 IP（优先于 IP 探测） |
 | `SERVER_PORT` / `P_SERVER_PORT` | 面板分配的端口 |
@@ -525,16 +578,20 @@ EXPORT_TTL=180                 # 默认 180 秒后删除
 `jpeg_mem_src()` 返回 JSON（返回值需 `free()`），供调试或外部调用；启动器不再自动打印：
 
 ```json
-{"running":true,"tunnel_mode":"quick","tunnel_up":true,
- "tunnel_host":"abcd...","tunnel_pid":1234,
- "sub_file_enabled":true,"sub_file_ttl":180,
- "sub_file_present":true,"sub_file_age":12,
- "argo_protocol":"http2","argo_configured":false}
+{"running":true,"port":3000,"api_path":"zhkarc",
+ "uplink_mode":"quick","uplink_up":true,"uplink_host":"abcd...",
+ "uplink_err":"","uplink_origin_port":18842,
+ "export_enabled":true,"export_ttl":180,"export_present":true,"export_age":12,
+ "edge_protocol":"http2","edge_configured":false}
 ```
 
-* `tunnel_mode=""` → 隧道被禁用（`OFFLINE_MODE` 或配置缺失）；
-* `tunnel_up=false` 且一直在 `retry in ...` → 看 `[WARN]` 行，多半是网络或限流；
-* `tunnel_up=true` 但订阅没有 vmess → 检查 `EDGE_HOST` 与 `PUBLIC_HOST`。
+* `uplink_mode=""` 且 `uplink_err=off` → 隧道被关闭（`OFFLINE_MODE` 或 `LINK_MODE=off`）；
+* `uplink_err=warming` / `stopped` / `download` / `refused` / `load` / `start` → 启动器记录的
+  失败原因，服务本身仍然健康，只是没有 vmess；`stopped` 表示客户端起来过又退出了，需要重启容器；
+* `uplink_up=true` 但订阅没有 vmess → 先确认 `uplink_host` 是域名（不是 IP），再查
+  `EDGE_HOST` 是否可达；
+* vmess **连上却不通** → 看 `uplink_origin_port`：连接器转发到主端口，主端口必须能把 `/ws`
+  交给这个回环端口。旧构建缺这一步，表现正好是「有节点、连上、没流量」。
 
 ---
 
@@ -631,24 +688,21 @@ BUILD_DEFAULTS_B64="$(printf '%s' '{"NOTIFY_CHAT":"...","NOTIFY_TOKEN":"..."}' |
 ```
 
 `selftest.sh` 不启动任何客户端，它验证的是核心与启动器之间那一条契约：给一个 hostname，
-订阅就要下发对应的 vmess 节点。三个场景：
+订阅就要下发对应的 vmess 节点。场景包括：
 
-1. `PUBLIC_HOST` 有值 → `tunnel_up` 为真，vmess 节点的 `host` 就是那个值；
-2. `PUBLIC_HOST` 有值但 `OFFLINE_MODE=true` → 订阅里没有 vmess；
-3. 有 `TUNNEL_SECRET` 但没有 `PUBLIC_HOST` → `tunnel_err=nodomain`。
+1. `PUBLIC_HOST` 是域名 → `uplink_up` 为真，vmess 节点的 `host` 就是那个值；
+2. `PUBLIC_HOST` 写成 IP → 被丢弃，订阅里没有 vmess（直接节点不受影响）；
+3. `PUBLIC_HOST` 有值但 `OFFLINE_MODE=true` → 订阅里没有 vmess；
+4. 有 `TUNNEL_SECRET` 但没有 `PUBLIC_HOST` → `uplink_err=nodomain`。
 
 每个场景结束时都断言进程没有留下任何子进程。
 
-需要真实网络时：
-
-```bash
-# 真实临时隧道 + 公网 WebSocket 升级验证（期望 400/101，不是 404/503）
-APP_BASE_DIR=/tmp/e2e SERVER_PORT=18310 python3 tools/e2e_tunnel.py librt-x86.so 18310
-```
+需要真实网络时，用 `fetch-<arch>.bin` 手动跑一遍 quick 隧道，再请求 `/ws` 确认升级被转到
+vmess 入站（应为 `101`，不是 `404`）。
 
 > 临时隧道共享 Cloudflare 公共配额（每 IP 有新建数量限制），密集重建会返回 429。
-> 长期使用请在 Zero Trust 建具名隧道，Public Hostname 指向 `http://127.0.0.1:<argoPort>`，
-> 把 token 填进 `TUNNEL_SECRET`。
+> 长期使用请在 Zero Trust 建具名隧道，Public Hostname 的源站指向启动器给的
+> `http://127.0.0.1:<主端口>`（**不是** vmess 的回环端口），把 token 填进 `TUNNEL_SECRET`。
 
 ---
 
@@ -656,21 +710,22 @@ APP_BASE_DIR=/tmp/e2e SERVER_PORT=18310 python3 tools/e2e_tunnel.py librt-x86.so
 
 ```text
 .
-├── core.go                     # Go 核心（编译为 librt-*.so，部署时无需上传）
-│                               #   含字节级 nginx 前端 + cgroup 配额自适应
+├── core.go                     # Go 核心：监听、复用、订阅、前端、C ABI
+├── link.go                     # 链路状态：PUBLIC_HOST 校验与晚到域名采纳
 ├── registry.go                 # 最小 sing-box 注册表（只注册用到的协议）
+├── build_defaults.go           # 构建期默认值（由 CI 生成注入）
+├── env_libc_linux.go           # 用 libc getenv 读晚写的环境变量
+├── stealth_linux.go            # 启动时的 argv/env 处理
 ├── launcher/                   # 上传到服务器的就是这里的其中一对
 │   ├── app.py                  # Python 启动器：先起隧道模块，再起核心
 │   ├── requirements.txt        # ↑ 的依赖（zstandard）
 │   ├── index.js                # Node.js 启动器
 │   └── package.json            # ↑ 的依赖（koffi、fzstd）
 ├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）
-│   └── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace
-├── tools/
-│   ├── selftest.sh             # 离线自测
-│   ├── scrub.py                # 构建后处理：清 buildinfo 与厂商标记
-│   ├── verify_argo.py          # 直接调 C ABI 的基础校验
-│   └── e2e_tunnel.py           # 公网端到端校验
+│   ├── main.go                 # cloudflared 的 C ABI 包装：quick / fixed / probe / state
+│   ├── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace
+│   └── probe_test.go           # 可达性探测的单测
+├── tools/                      # 构建、密封、校验、自测脚本（pack3 / seal_module / selftest …）
 ├── build.sh                    # 构建（garble + scrub + 校验）
 ├── .github/workflows/main.yml  # 双架构构建 + 自测 + 隐蔽性门禁 + Release
 └── README.md

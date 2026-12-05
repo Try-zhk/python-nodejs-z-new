@@ -6,7 +6,7 @@
 // Settings, all optional:
 //
 //   PORT       port to listen on              (or SERVER_PORT; default 3000)
-//   HOST_IP    address to publish             (detected when unset)
+//   HOST_IP    address override for a deployment with no connector
 //   LINK_MODE  "on" (default) or "off"; off never fetches the companion file
 //   WORK_DIR   where fetched files are kept   (default: next to this file)
 //
@@ -29,7 +29,7 @@ const fzstd = require('fzstd');
 // =========================================================================
 //
 //   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
-//   HOST_IP    对外 IP。空 = 自动探测
+//   HOST_IP    没有隧道模块时的手动地址覆盖。空 = 由核心自动探测
 //   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
 //   WORK_DIR   文件存放目录。默认 /tmp（重启自动清空）
 //
@@ -429,7 +429,7 @@ function fetchName() { return _x(6) + tag() + _x(7); }
 // Settings, all optional:
 //
 //   PORT       port to listen on              (or SERVER_PORT; default 3000)
-//   HOST_IP    address to publish             (detected when unset)
+//   HOST_IP    address override for a deployment with no connector
 //   LINK_MODE  "on" (default) or "off"; off never fetches the companion file
 //   WORK_DIR   where fetched files are kept   (default: next to this file)
 
@@ -509,13 +509,15 @@ function discard(name) {
 
 // How long to wait for the companion's address before starting without it.
 //
-// The runtime reads its address once at startup, so the companion has to have
-// an answer before boot() runs -- but waiting for it is what made a cold start
-// take a minute. A few seconds covers a healthy connector on a slow link; a
-// connector that has not reached an edge by then keeps trying in the
-// background, and the runtime picks up whatever it publishes on the next
-// refresh.
-const LINK_WAIT_MS = 8000;
+// How long to wait for the companion's address before starting without it.
+//
+// Kept short now that a late address is delivered by watchHost(): waiting here
+// delays the listener, and a connector that has not answered in three seconds
+// usually will not answer in eight either.
+const LINK_WAIT_MS = 3000;
+// How long to keep asking a warming connector for its address, after the
+// runtime is already up.
+const LINK_WATCH_MS = 30 * 60 * 1000;
 
 function hostOf(lib, waitMs) {
     const cfHost = lib.func('const char* ' + _x(15) + '()');
@@ -527,6 +529,45 @@ function hostOf(lib, waitMs) {
         return new Promise((res) => setTimeout(res, 250)).then(poll);
     };
     return poll();
+}
+
+// cfState labels a failure: "warming" (still trying) and "stopped" (started,
+// then went away) look identical in the subscription and are not the same
+// thing to act on.
+function cfState(lib) {
+    try {
+        return lib.func('const char* ' + _x(25) + '()')() || '';
+    } catch (e) {
+        return '';
+    }
+}
+
+// watchHost delivers the connector's address whenever it appears.
+//
+// The startup wait is a few seconds; a connector on a slow or filtered path
+// often registers later. When it does, this is the only place that knows the
+// hostname -- the module never writes it to the environment itself.
+//
+// process.env assignment reaches the C environ block through setenv(3), which
+// is the view the runtime reads for a name it did not see at init. Only the
+// name is written: an address in this slot is a node that fails during TLS.
+function watchHost(lib) {
+    const cfHost = lib.func('const char* ' + _x(15) + '()');
+    const deadline = Date.now() + LINK_WATCH_MS;
+    let done = false;
+    const tick = () => {
+        if (done) return;
+        if (Date.now() > deadline) { done = true; return; }
+        let got = '';
+        try { got = cfHost(); } catch (e) { done = true; return; }
+        if (got) {
+            process.env[_x(10)] = got;
+            done = true;
+            return;
+        }
+        setTimeout(tick, 2000).unref?.();
+    };
+    setTimeout(tick, 1000).unref?.();
 }
 
 async function main() {
@@ -557,19 +598,16 @@ async function main() {
         else fetchErr = both[1].reason;
     }
 
-    // 1. the core: map the file that was just fetched. It unpacks to the packed
-    // loader, so the entry points are the loader's own.
-    const lib = openModule(cachePath, 'cache');
-    const boot = lib.func('const char* ' + _x(0) + '(const char* profile)');
-    let halt = null;
-    try { halt = lib.func('int ' + _x(1) + '()'); } catch (e) { halt = null; }
-
-    const err = boot(process.env[_x(3)] || '');
-    if (err) throw new Error('unavailable');
-
-    // 2 + 3. the companion: wanted by default, skipped when the job is local-only.
+    // 1. the companion first, wanted by default and skipped when the job is
+    // local-only.
     //
-    // Every way this can fail is recorded in _T[22] before the runtime starts,
+    // It reads the token, the relay hostname and the protocol out of the
+    // environment at startup, and the runtime scrubs that block once it has
+    // booted. Starting the core first therefore emptied exactly the values the
+    // connector needed -- a named tunnel silently degraded to a quick one, and
+    // an operator-configured hostname never reached the node list.
+    //
+    // Every way this can fail is recorded in _T[23] before the runtime starts,
     // because "no relayed entry in the subscription" has several causes and the
     // service is otherwise healthy in all of them.
     let fetchLib = null;
@@ -604,10 +642,11 @@ async function main() {
                 } else {
                     host = await hostOf(fetchLib);
                     if (!host) {
-                        // Not up yet. Leave it running: it publishes its address
-                        // into the environment when it gets one, and the runtime
-                        // re-reads that on every refresh.
-                        failure = 'warming';
+                        // Not up yet. Leave it running; watchHost() hands the
+                        // address to the runtime as soon as it appears, and the
+                        // module says whether it is still trying or already
+                        // gone.
+                        failure = cfState(fetchLib) === 'stopped' ? 'stopped' : 'warming';
                     }
                 }
             } catch (e) {
@@ -616,19 +655,46 @@ async function main() {
             }
         }
     }
-    // The runtime publishes whatever address it is handed. When a companion is
-    // running, only its hostname is ever correct: the far end routes by the name
-    // in the handshake, so a node built around this server's IP reaches a host
-    // that has never heard of that name and fails during TLS. There is no
-    // configuration in which the fallback helps here, so it does not apply here.
+    // Only a hostname goes into the relay slot.
     //
-    // With no companion, there is no hostname to publish and the fallback is
-    // what keeps the direct entries pointing somewhere useful.
-    if (!host) host = hostIp();
+    // The runtime advertises a relayed node from this value, and the far end
+    // routes by the name in the handshake -- an address here is an entry that
+    // cannot work. Written early, it would also shadow the real name when the
+    // connector publishes it later.
+    //
+    // A deployment with no connector needs no value at all: the runtime answers
+    // the direct entries from the panel allocation and its own probes. HOST_IP
+    // is the documented manual override for such a host, and it belongs in the
+    // address slot, never the relay slot.
     if (host) process.env[_x(10)] = host;
+    else if (!fetchLib) {
+        const ip = hostIp();
+        if (ip) process.env.PUBLIC_IP = ip;
+    }
     // Also read during startup. The runtime turns it into the diagnostics field,
     // so the reason survives even though the companion object does not.
     if (failure) process.env[_x(23)] = failure;
+
+    // 2. the core: map the file that was just fetched and boot it. It unpacks
+    // to the packed loader, so the entry points are the loader's own.
+    const lib = openModule(cachePath, 'cache');
+    const boot = lib.func('const char* ' + _x(0) + '(const char* profile)');
+    let halt = null;
+    try { halt = lib.func('int ' + _x(1) + '()'); } catch (e) { halt = null; }
+
+    const err = boot(process.env[_x(3)] || '');
+    if (err) {
+        // Without a runtime there is nothing to serve; stop the companion
+        // rather than leaving a connector pointing at a dead port.
+        if (fetchLib) {
+            try { fetchLib.func('int ' + _x(14) + '()')(); } catch (e) { /* ignore */ }
+        }
+        throw new Error('unavailable');
+    }
+
+    // 3. the connector was still warming when the runtime booted. Keep asking
+    // for its address; the runtime adopts it on a later refresh.
+    if (fetchLib && !host) watchHost(fetchLib);
 
     let down = false;
     const stop = () => {

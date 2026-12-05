@@ -10,7 +10,7 @@ A single file, because a deployment should be one upload:
 Settings, all optional:
 
     PORT       port to listen on              (or SERVER_PORT; default 3000)
-    HOST_IP    address to publish             (detected when unset)
+    HOST_IP    address override for a deployment with no connector
     LINK_MODE  "on" (default) or "off"; off never fetches the companion file
     WORK_DIR   where fetched files are kept   (default: next to this file)
 
@@ -50,7 +50,7 @@ import zstandard as zstd
 # =========================================================================
 #
 #   PORT       端口。0 = 自动（面板的 SERVER_PORT，或 3000）
-#   HOST_IP    对外 IP。空 = 自动探测
+#   HOST_IP    没有隧道模块时的手动地址覆盖。空 = 由核心自动探测
 #   LINK_MODE  "on" = 要配套模块，"off" = 不要（省一次 16 MB 下载）
 #   WORK_DIR   文件存放目录。默认 /tmp（重启自动清空）
 #
@@ -136,7 +136,11 @@ _B = os.path.dirname(os.path.abspath(__file__))
 
 _SALT, _NONCE, _TAG = 16, 12, 16
 # How long to wait for the companion's address before starting without it.
-_LINK_WAIT = 8.0
+#
+# Kept short now that a late address is delivered by _watch_host(): waiting
+# here delays the listener, and a connector that has not answered in three
+# seconds usually will not answer in eight either.
+_LINK_WAIT = 3.0
 _LABEL = b"mod|"
 _MAX_PLAIN = 256 << 20
 # The build key, masked in two halves with different keys so no literal in
@@ -695,14 +699,14 @@ def _discard(name):
             pass
 
 
-def _host_of(lib, wait=8.0):
+def _host_of(lib, wait=_LINK_WAIT):
     """Poll the fetch module for the hostname it obtained.
 
     Bounded on purpose: this runs before the runtime starts, so every second
     spent here is a second the service is not listening. A connector that has
     not reached an edge by now may yet do so, and it keeps trying in the
-    background; the address it eventually publishes is read by the runtime on
-    its next refresh.
+    background; the address it eventually publishes is delivered by
+    _watch_host().
     """
     lib.cf_host.restype = ctypes.c_char_p
     deadline = time.time() + max(0.0, wait)
@@ -712,6 +716,57 @@ def _host_of(lib, wait=8.0):
             return got.decode("utf-8", "replace")
         time.sleep(0.25)
     return ""
+
+
+def _watch_host(lib, wait=1800.0):
+    """Deliver the connector's address whenever it appears.
+
+    The startup wait is a few seconds; a connector on a slow or filtered path
+    often registers later. When it does, this is the only place that knows the
+    hostname -- the module never writes it to the environment itself.
+
+    Writing the variable after the runtime is up works: the core reads the C
+    environ block, which setenv updates in place (the Go copy of the environment
+    is not consulted for a name it did not see at init).
+
+    Only the name is written. An address must never land in this slot: the far
+    end routes by the name in the handshake, so an IP here is an entry that
+    fails during TLS, and it would also shadow the real name when it arrives.
+    """
+    try:
+        lib.cf_host.restype = ctypes.c_char_p
+    except Exception:
+        return
+    deadline = time.time() + max(0.0, wait)
+    while time.time() < deadline:
+        try:
+            got = lib.cf_host()
+        except Exception:
+            return
+        if got:
+            value = got.decode("utf-8", "replace").strip()
+            if value:
+                os.environ[_x(_T[12])] = value
+                return
+        time.sleep(2.0)
+
+
+def _state_of(lib):
+    """The module's one-word state, or "" when it does not answer.
+
+    Used only to label a failure: "warming" means the connector is still
+    trying, "stopped" means it started and then went away. They look the same
+    from the subscription (no vmess) and are very different to act on.
+    """
+    try:
+        lib.cf_state.restype = ctypes.c_char_p
+        raw = lib.cf_state()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    return raw.decode("utf-8", "replace").strip()
+
 
 # --- main -----------------------------------------------------------------
 
@@ -780,30 +835,34 @@ def _serve():
                 else:
                     host = _host_of(fetch, wait=_LINK_WAIT)
                     if not host:
-                        # Not up yet. Leave it running: it publishes its address
-                        # into the environment when it gets one, and the runtime
-                        # re-reads that on every refresh.
-                        failure = "warming"
+                        # Not up yet. Leave it running; _watch_host() hands the
+                        # address to the runtime as soon as it appears. The
+                        # module can say whether it is still trying or already
+                        # gone, which is the difference between "wait" and
+                        # "restart the container".
+                        failure = "stopped" if _state_of(fetch) == "stopped" else "warming"
             except Exception:
                 fetch = None
                 failure = "start"
 
-    # HOST_IP is a fallback, not an override.
+    # Only a hostname ever goes into the relay slot.
     #
-    # The runtime publishes whatever address it is handed. When a companion is
-    # running, only its hostname is ever correct: the far end routes by the name
-    # in the handshake, so a node built around this server's IP reaches a host
-    # that has never heard of that name and fails during TLS. There is no
-    # configuration in which the fallback helps here, so it does not apply here.
+    # The runtime advertises a relayed node from this value, and the far end
+    # routes by the name in the handshake -- an address here is an entry that
+    # cannot work. Written early, it would also block the real name when the
+    # connector publishes it later, which is exactly the failure this replaces.
     #
-    # With no companion, there is no hostname to publish and the fallback is
-    # what keeps the direct entries pointing somewhere useful.
-    if not host:
-        host = _host_ip()
+    # A deployment with no connector needs no value at all: the runtime answers
+    # the direct entries from the panel allocation and its own probes.
     if host:
-        # Read by the runtime during startup; it publishes this address so
-        # clients can reach the service from outside.
         os.environ[_x(_T[12])] = host
+    elif fetch is None:
+        # HOST_IP is the documented manual override for a host with no panel
+        # allocation and no working lookup. It belongs in the address slot the
+        # runtime reads, never in the relay slot.
+        ip = _host_ip()
+        if ip:
+            os.environ["PUBLIC_IP"] = ip
     if failure:
         # Also read during startup. The runtime turns it into the diagnostics
         # field, so the reason survives even though the companion object does
@@ -841,6 +900,11 @@ def _serve():
             except Exception:
                 pass
         raise RuntimeError("unavailable")
+
+    # The connector was still warming when the runtime booted. Keep asking for
+    # its address in the background; the runtime adopts it on a later refresh.
+    if fetch is not None and not host:
+        _thread_arg(_watch_host, fetch).start()
 
     state = {"down": False}
 

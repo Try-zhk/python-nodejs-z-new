@@ -28,8 +28,28 @@ import (
 	"github.com/cloudflare/cloudflared/metrics"
 )
 
+// The companion module: the tunnel client, loaded into the host process.
+//
+// It is one half of a two-module runtime. The core module owns the proxy
+// listeners and the subscription; this one owns the connector. Neither starts
+// the other: the launcher maps both and calls these entry points, which is why
+// the core can keep carrying the direct entries when this module is missing,
+// refused, or unable to reach an edge.
+//
+// Contract with the core (all through the process environment, which the core
+// re-reads on refresh):
+//
+//	PUBLIC_HOST / ARGO_DOMAIN  the relay hostname this module publishes
+//	TUNNEL_SECRET / ARGO_AUTH  the token, when the tunnel is a named one
+//	CDN_PROTOCOL / ARGO_PROTOCOL  http2 (default), quic, or auto
+//
+// The origin URL is passed in by the launcher (cf_start): it is the public
+// listener of the core, which recognises the WebSocket upgrade and hands it to
+// the loopback vmess inbound. That indirection is deliberate -- the core owns
+// which port the inbound landed on, and the host does not have to learn it.
+
 // init runs when the module is mapped, before anything in it gets a chance
-// to write. Two things matter here:
+// to write. Three things matter here:
 //
 //   - the standard log package captured the REAL stderr at package init,
 //     before start() swaps os.Stderr to the capture pipe. Anything in this
@@ -39,9 +59,13 @@ import (
 //     that hole for good.
 //   - the client is a guest in a metered process: half the default GC target
 //     keeps the heap tight without thrashing.
+//   - a deployment configured with the old proxy knob expects the connector to
+//     honour it. The core used to translate it for a child process; there is no
+//     child any more, so the translation happens once, here.
 func init() {
 	log.SetOutput(io.Discard)
 	debug.SetGCPercent(40)
+	applyUpstreamProxy()
 }
 
 var (
@@ -62,20 +86,93 @@ var (
 //	"Your quick Tunnel has been created! Visit it at https://x.trycloudflare.com"
 var hostPattern = regexp.MustCompile(`https://[A-Za-z0-9-]+\.trycloudflare\.com`)
 
-// start runs the tunnel client inside the calling process. The quick-tunnel
-// hostname is captured from the client's own output, so the host process can
-// poll cf_host() instead of parsing logs itself.
+// firstEnv returns the first non-empty value among names.
+//
+// The neutral name is tried before the spelling it replaced, which keeps an
+// older deployment working without documentation repeating both.
+func firstEnv(names ...string) string {
+	for _, name := range names {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func tunnelToken() string { return firstEnv("TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH") }
+func tunnelDomain() string { return firstEnv("PUBLIC_HOST", "ARGO_DOMAIN") }
+
+// tunnelProtocol is the transport the connector should use.
+//
+// http2 is the default for a reason: most containers and free PaaS block
+// outbound UDP 7844, and `auto` spends every start waiting for a QUIC handshake
+// that cannot complete before falling back. The value is validated here so a
+// typo degrades to the default instead of making the client reject its argv.
+func tunnelProtocol() string {
+	switch p := strings.ToLower(firstEnv("CDN_PROTOCOL", "ARGO_PROTOCOL")); p {
+	case "quic", "http2", "auto":
+		return p
+	}
+	return "http2"
+}
+
+// applyUpstreamProxy translates the one documented knob into the three standard
+// variables the connector reads. Anything already set wins.
+func applyUpstreamProxy() {
+	proxy := firstEnv("UPSTREAM_PROXY", "TUNNEL_PROXY")
+	if proxy == "" {
+		return
+	}
+	for _, key := range []string{
+		"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+		"https_proxy", "http_proxy", "all_proxy",
+	} {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			_ = os.Setenv(key, proxy)
+		}
+	}
+}
+
+// start runs the tunnel client inside the calling process.
+//
+// Two modes, selected by whether a token is configured:
+//
+//	fixed  a named tunnel. The connector runs `tunnel run` with TUNNEL_TOKEN in
+//	       the environment and never prints a hostname; the operator's public
+//	       hostname is the one to publish, so it is taken from the environment.
+//	quick  an account-less tunnel. `--url` names the origin locally and the
+//	       connector prints the assigned hostname, which drain() captures.
+//
+// The quick-tunnel hostname is captured from the client's own output, so the
+// host process can poll cf_host() instead of parsing logs itself.
 func start(localURL string) int {
+	token := tunnelToken()
+	proto := tunnelProtocol()
+	domain := tunnelDomain()
+
 	mu.Lock()
-	defer mu.Unlock()
 	if running {
+		mu.Unlock()
 		return 1
 	}
+	running = true
+	started = true
+	quit = make(chan struct{})
+	quitCh := quit
+	mu.Unlock()
+
+	hostMu.Lock()
+	hostname = ""
+	if token != "" {
+		// A named tunnel has no printed address; the operator configured one.
+		hostname = domain
+	}
+	hostMu.Unlock()
+
 	_ = os.Setenv("QUIC_GO_DISABLE_ECN", "1")
 	metrics.RegisterBuildInfo("embedded", "unknown", "embedded")
 
 	info := cliutil.GetBuildInfo("embedded", "embedded")
-	quit = make(chan struct{})
 
 	// Capture the client's output before its logger picks a writer.
 	//
@@ -96,19 +193,35 @@ func start(localURL string) int {
 
 	app := &cli.App{Name: "cf", HideHelp: true}
 	app.Commands = tunnel.Commands()
-	tunnel.Init(info, quit)
+	tunnel.Init(info, quitCh)
 
-	args := []string{"cf", "tunnel", "--no-autoupdate",
-		"--protocol", "http2", "--url", localURL}
-	go func() { _ = app.Run(args) }()
+	// argv carries the mode and the origin, never the token: /proc/<pid>/cmdline
+	// is world-readable, /proc/<pid>/environ is not. The token reaches the
+	// client through TUNNEL_TOKEN (the fixed branch).
+	args := []string{"cf", "tunnel", "--no-autoupdate", "--protocol", proto}
+	if token != "" {
+		_ = os.Setenv("TUNNEL_TOKEN", token)
+		args = append(args, "run")
+	} else {
+		args = append(args, "--url", localURL)
+	}
 
-	running = true
-	started = true
+	go func() {
+		_ = app.Run(args)
+		// The client is gone: an edge that dropped the last channel, a bad
+		// argument, or a host that killed it. Report that honestly instead of
+		// leaving "running" set, which would make cf_state claim a live tunnel
+		// that no longer exists.
+		mu.Lock()
+		running = false
+		mu.Unlock()
+	}()
+
 	return 0
 }
 
 var (
-	g_pipeR       *os.File
+	g_pipeR        *os.File
 	g_restoreStdio func()
 )
 
@@ -190,6 +303,18 @@ func drain(pipeR *os.File) {
 	}
 }
 
+// restoreStdio puts the host's descriptors back, once.
+func restoreStdio() {
+	if g_restoreStdio != nil {
+		g_restoreStdio()
+		g_restoreStdio = nil
+	}
+	if g_pipeR != nil {
+		_ = g_pipeR.Close()
+		g_pipeR = nil
+	}
+}
+
 //export cf_start
 func cf_start(cURL *C.char) C.int {
 	if cURL == nil {
@@ -198,31 +323,35 @@ func cf_start(cURL *C.char) C.int {
 	return C.int(start(C.GoString(cURL)))
 }
 
+// closeQuit closes the shutdown channel at most once.
+//
+// cloudflared's own signal handling may have closed it already (the channel is
+// shared: tunnel.Init watches it, and a SIGTERM that reaches both handlers ends
+// with two closes). A second close panics, and a panic on the shutdown path
+// takes the whole host down over bookkeeping -- so the duplicate is swallowed
+// rather than allowed to become the last thing the process does.
+func closeQuit(ch chan struct{}) {
+	defer func() { _ = recover() }()
+	close(ch)
+}
+
 //export cf_stop
 func cf_stop() C.int {
 	mu.Lock()
-	defer mu.Unlock()
-	if !running || quit == nil {
-		return 1
-	}
-	close(quit)
+	q := quit
 	quit = nil
+	wasRunning := running
 	running = false
 	started = false
+	mu.Unlock()
 
-	// Put the host's own descriptors back.
-	//
-	// The host redirected fd 1/2 around dlopen() and restored them afterwards,
-	// but this module replaced them again in start() and that replacement must
-	// not outlive the client: everything the host prints after cf_stop would
-	// otherwise land in a pipe nobody is reading any more.
-	if g_restoreStdio != nil {
-		g_restoreStdio()
-		g_restoreStdio = nil
+	restoreStdio()
+
+	if q == nil && !wasRunning {
+		return 1
 	}
-	if g_pipeR != nil {
-		_ = g_pipeR.Close()
-		g_pipeR = nil
+	if q != nil {
+		closeQuit(q)
 	}
 	return 0
 }
@@ -317,15 +446,20 @@ func state() string {
 	runningNow := running
 	wasStarted := started
 	mu.Unlock()
+
 	hostMu.Lock()
 	h := hostname
 	hostMu.Unlock()
+
 	switch {
 	case runningNow && h != "":
 		return "up"
 	case runningNow:
 		return "noanswer"
 	case wasStarted:
+		// start() was called and the client is no longer running: it died, or
+		// the edge rejected it. Distinct from "idle" (never asked) and from
+		// "noanswer" (running but silent).
 		return "stopped"
 	default:
 		return "idle"

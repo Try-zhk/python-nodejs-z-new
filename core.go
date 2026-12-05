@@ -640,7 +640,9 @@ func (s *runtimeState) initConfig() {
 	s.hy2ObfsPwd = s.getEnv("UDP_MASK_KEY", hex.EncodeToString(defObfs[:])[:16])
 
 	s.disableArgo = strings.EqualFold(s.getEnv("OFFLINE_MODE", "false"), "true")
-	s.argoDomain = s.getEnv("PUBLIC_HOST", "")
+	// A relay hostname is a name, never an address; relayHost() rejects an IP
+	// so a stale launcher fallback cannot become a vmess node's SNI.
+	s.argoDomain = s.relayHost()
 	s.argoAuth = s.getEnv("TUNNEL_SECRET", "")
 	s.argoProto = strings.ToLower(s.getEnv("CDN_PROTOCOL", "http2"))
 	if s.argoProto != "auto" && s.argoProto != "quic" && s.argoProto != "http2" {
@@ -1326,6 +1328,12 @@ func (s *runtimeState) detectPublicIP() string {
 	// one put that name into the direct entries: a client then dialled the relay
 	// on the direct port, a host that does not answer there, and every node in
 	// the subscription failed at once. Two different questions, kept apart.
+	//
+	// It can still arrive under another candidate name (a panel that exports
+	// CF_DOMAIN, a deployment that also set PUBLIC_DOMAIN), so any candidate
+	// that names the relay is skipped too. Read once, before the loop.
+	relayName := strings.ToLower(strings.TrimSuffix(s.relayHost(), "."))
+
 	for _, k := range []string{
 		"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
 		"DOMAIN", "PUBLIC_DOMAIN", "CF_DOMAIN",
@@ -1346,6 +1354,9 @@ func (s *runtimeState) detectPublicIP() string {
 			v = strings.SplitN(v, ":", 2)[0]
 		}
 		if v == "" || v == "0.0.0.0" || v == "127.0.0.1" || v == "localhost" {
+			continue
+		}
+		if relayName != "" && strings.EqualFold(strings.TrimSuffix(v, "."), relayName) {
 			continue
 		}
 		// A panel behind NAT can hand out a private address. Remember it as a
@@ -1665,30 +1676,15 @@ func (s *runtimeState) tagName(proto, asTag string) string {
 }
 
 func (s *runtimeState) refreshSubscription() string {
-	// Pick up an address the host published after startup.
+	// Adopt an address the connector published after boot.
 	//
-	// The host no longer blocks its start waiting for the connector: it gives it
-	// a few seconds and then boots with the direct entries. A connector that
-	// reaches an edge afterwards writes its hostname into the environment, and
-	// this is where that arrives -- on the next refresh, which the background
-	// loop runs often during the first minutes.
-	//
-	// Read through getEnv, which sees a late write (getenv(3) reflects setenv
-	// even though the Go runtime's copy of the environment does not).
-	//
-	// Only a change is acted on, and only to bring the link up. A value that is
-	// already there was handled at boot, including the "named link with no
-	// address" case that must keep reporting nodomain.
-	if fresh := strings.TrimSpace(s.getEnv("PUBLIC_HOST", "")); fresh != "" {
-		s.mu.Lock()
-		if s.argoDomain == "" && !s.disableArgo {
-			s.argoDomain = fresh
-			s.tunnelHost = fresh
-			s.tunnelUp = true
-			s.tunnelErr = ""
-		}
-		s.mu.Unlock()
-	}
+	// The launcher only waits a few seconds at startup; a connector on a slow
+	// or filtered path often registers later and writes its hostname into the
+	// environment when it does. adoptRelayHost reads that through libc (so a
+	// late setenv is visible), rejects anything that is not a name, and replaces
+	// a stale value instead of only filling an empty slot -- the rule that used
+	// to strand a real hostname behind the launcher's address fallback.
+	s.adoptRelayHost()
 
 	// One lock, complete snapshot. s.cfIP / s.cfPort were read further down
 	// without the lock while the refresh goroutine writes serverIP and udpOK,
@@ -2512,6 +2508,10 @@ func rt2() *C.char {
 		"export_age":      subFileAge,
 		"edge_protocol":   app.argoProto,
 		"edge_configured": app.argoAuth != "",
+		// Where a relayed handshake lands inside this process. Useful when a
+		// deployment has a relayed entry that connects but carries nothing:
+		// the connector forwards to the public port, which must hand /ws here.
+		"uplink_origin_port": app.argoPort,
 
 		// Older spellings, kept for the tooling that already reads them.
 		"sub_path":         app.subPath,
@@ -2643,19 +2643,27 @@ type requestHead struct {
 	keepAlive bool
 }
 
-func readRequestHead(br *bufio.Reader) (*requestHead, error) {
+// readRequestHead reads one request head and returns both the parsed view and
+// the exact bytes it consumed.
+//
+// The raw bytes matter for one call site: a tunnelled WebSocket handshake has
+// to be forwarded to the vmess inbound unchanged, and a reconstructed head is
+// not guaranteed to say the same thing (header order, spacing and the
+// Sec-WebSocket-Key extension list all travel). Re-reading them is impossible
+// once the reader has moved on.
+func readRequestHead(br *bufio.Reader) ([]byte, *requestHead, error) {
 	var head []byte
 	for {
 		line, err := br.ReadSlice('\n')
 		head = append(head, line...)
 		if len(head) > maxRequestHead {
-			return nil, errHeadTooLarge
+			return nil, nil, errHeadTooLarge
 		}
 		if err == bufio.ErrBufferFull {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if bytes.HasSuffix(head, []byte("\r\n\r\n")) {
 			break
@@ -2664,7 +2672,11 @@ func readRequestHead(br *bufio.Reader) (*requestHead, error) {
 			break
 		}
 	}
-	return parseRequestHead(head)
+	req, err := parseRequestHead(head)
+	if err != nil {
+		return head, nil, err
+	}
+	return head, req, nil
 }
 
 func parseRequestHead(raw []byte) (*requestHead, error) {
@@ -3058,7 +3070,7 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 	for served := 0; served < maxRequestsConn; served++ {
 		_ = conn.SetReadDeadline(time.Now().Add(headReadTimeout))
 
-		req, err := readRequestHead(br)
+		raw, req, err := readRequestHead(br)
 		if err == errHeadTooLarge {
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			s.writeError(bw, nil, 431, false)
@@ -3072,6 +3084,17 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 			return
 		}
 
+		// A relayed client arrives through the connector as plain HTTP on this
+		// port. The vmess+ws inbound listens on a loopback-only port, so the
+		// upgrade is handed to it here. Without this branch the connector
+		// delivered /ws to the static site, answered 404, and the vmess entry
+		// "connected but carried nothing" -- which is the failure that looks
+		// like a broken node.
+		if s.isRelayUpgrade(req) {
+			s.serveRelay(conn, br, raw)
+			return
+		}
+
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		keep := req.keepAlive && served < maxRequestsConn-1
 		if !s.respond(bw, req, keep) || !keep {
@@ -3080,6 +3103,79 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 		// Park on the keep-alive timeout rather than the header timeout.
 		_ = conn.SetReadDeadline(time.Now().Add(idleKeepAlive))
 	}
+}
+
+// isRelayUpgrade reports whether the request is the tunnelled WebSocket
+// handshake that belongs to the vmess inbound.
+//
+// Both conditions are checked. The path alone would let an ordinary probe reach
+// the inbound (a needless difference in answers), and the header alone would
+// hijack a request aimed at the site's own paths. Together they identify the
+// one shape a relayed node produces.
+func (s *runtimeState) isRelayUpgrade(req *requestHead) bool {
+	if req == nil || req.method != "GET" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.headers["upgrade"]), "websocket") {
+		return false
+	}
+	s.mu.RLock()
+	disabled := s.disableArgo
+	s.mu.RUnlock()
+	if disabled {
+		return false
+	}
+	return trimTrailingSlash(req.path) == "/ws"
+}
+
+// serveRelay forwards an already-parsed WebSocket handshake to the loopback
+// vmess inbound and then splices the two connections.
+//
+// `head` already includes the bytes the multiplexer consumed while sniffing,
+// so it is written as-is and nothing is replayed twice. `br` may still hold
+// bytes that arrived with the handshake (early data); those are forwarded
+// before the splice starts, or the inbound would see a gap.
+func (s *runtimeState) serveRelay(conn net.Conn, br *bufio.Reader, head []byte) {
+	up, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", s.argoPort), 8*time.Second)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+
+	// The HTTP path set deadlines for the head exchange. A tunnel connection is
+	// long-lived, so both ends go back to no deadline before the splice.
+	_ = conn.SetDeadline(time.Time{})
+	_ = up.SetDeadline(time.Time{})
+	if tc, ok := up.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	if _, err := up.Write(head); err != nil {
+		return
+	}
+	if n := br.Buffered(); n > 0 {
+		if _, err := io.CopyN(up, br, int64(n)); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(up, conn)
+		if tc, ok := up.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(conn, up)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
 }
 
 // serveFrontendListener accepts on a listener the camouflage site owns directly

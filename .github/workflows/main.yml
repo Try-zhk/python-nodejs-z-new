@@ -93,7 +93,8 @@ jobs:
                    tg_defaults.go \
                    tools/guard_logic.c tools/guard_logic.h \
                    tools/guard_logic_test.c tools/decoy.c \
-                   tools/core_exports.map pack.sh launcher/app.py launcher/index.js; do
+                   tools/core_exports.map pack.sh launcher/app.py launcher/index.js \
+                   link.go; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
               missing=1

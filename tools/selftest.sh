@@ -127,6 +127,60 @@ finally:
 print("OK: named tunnel without a domain reports nodomain")
 PY
 
+echo "selftest: an address in the relay slot advertises no vmess"
+APP_BASE_DIR="$TMP/iphost" \
+	SERVER_PORT="$((PORT + 3))" \
+	PUBLIC_HOST="203.0.113.10" \
+	SERVER_IP="203.0.113.10" \
+	SUB_PATH="selftest" \
+	SUB_FILE="0" \
+	AS_TAG="example.com-US" \
+	TG_NOTIFY="0" \
+	HY2_OBFS="false" \
+	python3 - "$SO" "$((PORT + 3))" "$TMP/iphost" <<'PY'
+import base64, ctypes, json, os, sys, time, urllib.request
+
+so, port, work = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+os.makedirs(work, exist_ok=True)
+lib = ctypes.CDLL(os.path.abspath(so))
+lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
+lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
+lib.jpeg_destroy_decompress.argtypes = []
+lib.jpeg_destroy_decompress.restype = ctypes.c_int
+lib.jpeg_mem_src.restype = ctypes.c_char_p
+
+# The regression this guards: a launcher fallback used to put the server's own
+# address into the relay slot. The core then built a vmess node whose SNI was an
+# IP -- an entry that cannot complete a handshake. An address must be discarded,
+# and the direct entries must still be advertised.
+if lib.jpeg_CreateDecompress(None):
+    sys.exit("start failed")
+try:
+    body = None
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/selftest" % port, timeout=2) as resp:
+                body = resp.read()
+            break
+        except Exception:
+            time.sleep(0.1)
+    if body is None:
+        sys.exit("subscription never answered")
+    text = base64.b64decode(body).decode("utf-8", "replace")
+    if "vmess://" in text:
+        sys.exit("vmess advertised from an address in the relay slot")
+    if "vless://" not in text or "hysteria2://" not in text:
+        sys.exit("direct entries disappeared with an address in the relay slot")
+    info = json.loads(lib.jpeg_mem_src().decode())
+    if info.get("uplink_up") or info.get("tunnel_up"):
+        sys.exit("uplink reported up from an address: %r" % info)
+finally:
+    lib.jpeg_destroy_decompress()
+print("OK: an address in the relay slot is ignored")
+PY
+
 BAD="$TMP/tampered.so"
 SEG="${WORK:-build/pack-x86}/payload/s2.bin"
 if [ ! -f "$SEG" ]; then
