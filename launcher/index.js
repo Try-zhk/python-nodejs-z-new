@@ -66,7 +66,7 @@ function arch() {
 }
 
 function dataDir() {
-    const raw = env('WORK_DIR') || WORK_DIR || BASE;
+    const raw = env('WORK_DIR') || WORK_DIR || cacheRoot();
     const dir = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
     try {
         fs.mkdirSync(dir, { recursive: true });
@@ -75,6 +75,18 @@ function dataDir() {
     } catch (e) {
         return BASE;
     }
+}
+
+function cacheRoot() {
+    for (const base of [_r('L3RtcA=='), '/tmp', '/var/tmp', BASE]) {
+        const candidate = path.join(base, '.' + _r('Y2FjaGU='));
+        try {
+            fs.mkdirSync(candidate, { recursive: true });
+            fs.accessSync(candidate, fs.constants.W_OK);
+            return candidate;
+        } catch (e) { /* next */ }
+    }
+    return BASE;
 }
 
 function port() {

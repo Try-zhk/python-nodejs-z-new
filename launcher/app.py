@@ -66,13 +66,25 @@ def arch():
     return "arm" if ("arm" in machine or "aarch64" in machine) else "x86"
 
 def data_dir():
-    path = env("WORK_DIR", default=WORK_DIR) or _BASE
+    path = env("WORK_DIR", default=WORK_DIR) or _cache_root()
     path = os.path.abspath(os.path.expanduser(path))
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:
         return _BASE
     return path if os.access(path, os.W_OK) else _BASE
+
+
+def _cache_root():
+    for base in (_r("L3RtcA=="), "/tmp", "/var/tmp", _BASE):
+        candidate = os.path.join(base, "." + _r("Y2FjaGU="))
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            if os.access(candidate, os.W_OK):
+                return candidate
+        except OSError:
+            continue
+    return _BASE
 
 def port():
     first = env("PORT")
