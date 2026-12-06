@@ -163,7 +163,8 @@ def main():
     # Another listener may already own the port -- the process that was started
     # from this file before it was replaced, still running from memory. In that
     # case this file is a copy, not the service: wait for it to go away rather
-    # than fight over the socket, so `ps` and `ls` keep telling the same story.
+    # than fight over the socket, so the process table and the file keep telling
+    # the same story.
     #
     # The test is a connect, not a bind. SO_REUSEADDR makes bind succeed next to
     # an existing listener on some kernels, so a bind probe answers the wrong
