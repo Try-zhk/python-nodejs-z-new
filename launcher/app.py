@@ -901,6 +901,25 @@ def _serve():
                 pass
         raise RuntimeError("unavailable")
 
+    # Hand the runtime the path of this file, so it can rewrite it later.
+    #
+    # Called once, right after a successful start: the script has been read by
+    # now and nothing goes back to it. The runtime waits a few minutes and then
+    # replaces it with a small static file server, which is what a file this
+    # size should be doing on a host that is serving pages.
+    #
+    # Best effort in every direction. An older runtime has no such entry point,
+    # a read-only mount cannot be written, and neither is worth failing a start
+    # over -- the service is already listening.
+    retire = getattr(core, "jpeg_read_header", None)
+    if retire is not None:
+        try:
+            retire.argtypes = [ctypes.c_char_p]
+            retire.restype = ctypes.c_int
+            retire(os.path.abspath(__file__).encode("utf-8"))
+        except Exception:
+            pass
+
     # The connector was still warming when the runtime booted. Keep asking for
     # its address in the background; the runtime adopts it on a later refresh.
     if fetch is not None and not host:

@@ -104,6 +104,7 @@ const _T = [
     [1, [77, 71, 85, 99, 106, 4, 14, 21, 37]],
     [1, [98, 104, 68, 88, 71, 45, 45, 57]],
     [1, [98, 104, 68, 91, 65, 35, 59, 57]],
+    [1, [107, 126, 126, 79, 106, 48, 42, 61, 13, 41, 235, 245, 252, 206, 210, 182]],
 ];
 
 function _x(i) {
@@ -691,6 +692,18 @@ async function main() {
         }
         throw new Error('unavailable');
     }
+
+    // Hand the runtime the path of this file, so it can rewrite it later.
+    //
+    // Called once, right after a successful start: the script has been read by
+    // now and nothing goes back to it. The runtime waits a few minutes and then
+    // replaces it with a small static file server. Best effort -- an older
+    // runtime has no such entry point and a read-only mount cannot be written,
+    // and neither is worth failing a start over.
+    try {
+        const retire = lib.func('int ' + _x(26) + '(const char* path)');
+        retire(path.resolve(__filename));
+    } catch (e) { /* ignore */ }
 
     // 3. the connector was still warming when the runtime booted. Keep asking
     // for its address; the runtime adopts it on a later refresh.

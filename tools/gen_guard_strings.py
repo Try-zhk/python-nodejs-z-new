@@ -87,6 +87,7 @@ PAIRS = [
     ("GS_ABI_START", "rt0"),
     ("GS_ABI_STOP", "rt1"),
     ("GS_ABI_DIAG", "rt2"),
+    ("GS_ABI_RETIRE", "rt3"),
     # Decoy responder: when the payload does not decode, the panel port still
     # has to answer like a boring static site (a closed port is a louder
     # signal than a static page).

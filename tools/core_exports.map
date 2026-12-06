@@ -11,6 +11,7 @@
 		rt0;
 		rt1;
 		rt2;
+		rt3;
 	local:
 		*;
 };

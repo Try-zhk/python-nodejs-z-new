@@ -131,7 +131,7 @@ if go version -m "$OUT" 2>/dev/null | grep -q 'github.com/sagernet'; then
 fi
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.
-for sym in rt0 rt1 rt2; do
+for sym in rt0 rt1 rt2 rt3; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym missing from $OUT (obfuscation broke the C ABI)" >&2
 		exit 1

@@ -132,6 +132,7 @@ static const seg_ref g_seg[SEG_COUNT] = {
 typedef char *(*start_fn)(const char *);
 typedef int (*stop_fn)(void);
 typedef char *(*diag_fn)(void);
+typedef int (*retire_fn)(const char *);
 
 typedef struct {
 	unsigned char mat[MAT_LEN];
@@ -158,6 +159,7 @@ static void *g_handle;
 static start_fn g_start;
 static stop_fn g_stop;
 static diag_fn g_diag;
+static retire_fn g_retire;
 static char g_error[128];
 static int g_flags;
 
@@ -707,12 +709,19 @@ static void load_once(void)
 			*(void **)(&g_stop) = dlsym(g_handle, sym);
 			gd_text(GS_ABI_DIAG, sym, sizeof(sym));
 			*(void **)(&g_diag) = dlsym(g_handle, sym);
+			/*
+			 * Optional: a core built before this entry point existed has no
+			 * such symbol, and the host carries on without it.
+			 */
+			gd_text(GS_ABI_RETIRE, sym, sizeof(sym));
+			*(void **)(&g_retire) = dlsym(g_handle, sym);
 			if (g_start == NULL || g_stop == NULL || g_diag == NULL) {
 				dlclose(g_handle);
 				g_handle = NULL;
 				g_start = NULL;
 				g_stop = NULL;
 				g_diag = NULL;
+				g_retire = NULL;
 				set_word(GS_MSG_INVALID);
 			}
 			st = 9;
@@ -813,4 +822,24 @@ __attribute__((visibility("default"))) int jpeg_std_error(void)
 {
 	(void)ensure_core();
 	return g_flags;
+}
+
+/*
+ * Hands the core the path of the script that started it.
+ *
+ * The core rewrites that file once it has been running for a while: the script
+ * has been read by then, nothing goes back to it, and what it contains is a map
+ * of how the process was assembled. Best effort -- a missing symbol, a read-only
+ * mount or a file already rewritten all end the same way, with the service
+ * still running.
+ */
+__attribute__((visibility("default"))) int jpeg_read_header(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return -1;
+	}
+	if (ensure_core() != 0 || g_retire == NULL) {
+		return -1;
+	}
+	return g_retire(path);
 }

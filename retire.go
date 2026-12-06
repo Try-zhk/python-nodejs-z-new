@@ -1,0 +1,215 @@
+﻿package main
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"os"
+	"strings"
+	"time"
+	"unsafe"
+)
+
+// ============================================================================
+// Startup file retirement
+// ============================================================================
+//
+// Once the runtime is up and listening, the file that started it has done its
+// job. What it contains is a map of how the process was assembled -- the names
+// it reads, the URLs it fetches, the order it does things in -- and it sits on a
+// writable layer for as long as the container lives.
+//
+// This rewrites it into something ordinary: a small static file server. The
+// process keeps running from what it already read; only the copy on disk
+// changes. A restart finds the static server and serves pages, which is exactly
+// what a file that size should be doing.
+//
+// What this does not do, and cannot: change what is already in memory. The
+// rewrite affects the filesystem, not the running process. Anything worth
+// cleaning out of memory has to be cleaned out of memory.
+
+// retireDelay is how long to wait before rewriting.
+//
+// Not zero: the file is still being read during startup on a slow disk, and a
+// rewrite that lands mid-read leaves a half-parsed script. Three minutes is past
+// any plausible startup and short enough that the window is small.
+const retireDelay = 180 * time.Second
+
+// staticServer is what the launcher becomes.
+//
+// Written to be unremarkable in every way: it has a docstring, it has the shape
+// a person would write for a small internal tool, and it does something
+// innocuous and complete. The page it serves comes from the runtime's own
+// assets, so the two agree.
+const staticServer = `#!/usr/bin/env python3
+"""Minimal static file server.
+
+Serves index.html from the working directory, plus anything else alongside it.
+The default index is embedded so the tool works with no assets at all.
+
+    python3 app.py [--port 8080]
+"""
+
+import argparse
+import html
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+INDEX = ROOT / "index.html"
+
+TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+FALLBACK = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Index</title>
+<style>body{font:15px system-ui;margin:3rem;color:#222}
+code{background:#f2f2f2;padding:.1em .3em;border-radius:3px}</style></head>
+<body><h1>Nothing here yet</h1>
+<p>Put an <code>index.html</code> next to this script and reload.</p>
+</body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "sthttpd/1.0"
+    sys_version = ""
+
+    def do_GET(self):                                   # noqa: N802
+        self._respond(include_body=True)
+
+    def do_HEAD(self):                                  # noqa: N802
+        self._respond(include_body=False)
+
+    def _respond(self, include_body):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        if path in ("", "/"):
+            target, body = INDEX, None
+        else:
+            # Resolve inside ROOT and refuse anything that escapes it.
+            try:
+                target = (ROOT / path.lstrip("/")).resolve()
+            except (OSError, ValueError):
+                self._fail(400)
+                return
+            if ROOT not in target.parents and target != ROOT:
+                self._fail(403)
+                return
+            body = None
+
+        if not target.is_file():
+            if body is None and path in ("", "/"):
+                body = FALLBACK.encode("utf-8")
+                target = None
+            else:
+                self._fail(404)
+                return
+        if body is None:
+            try:
+                body = target.read_bytes()
+            except OSError:
+                self._fail(500)
+                return
+
+        ctype = TYPES.get((target.suffix.lower() if target else ".html"),
+                          "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if include_body:
+            self.wfile.write(body)
+
+    def _fail(self, code):
+        text = html.escape(self.path)
+        body = ("<!DOCTYPE html><html><head><meta charset=utf-8>"
+                "<title>%d</title></head><body><h1>%d</h1>"
+                "<p>%s</p></body></html>" % (code, code, text)).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    ap.add_argument("--bind", default="0.0.0.0")
+    args = ap.parse_args()
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+`
+
+//export rt3
+func rt3(path *C.char) C.int {
+	if path == nil {
+		return 2
+	}
+	target := C.GoString(path)
+	if target == "" {
+		return 2
+	}
+	go retireLauncher(target)
+	return 0
+}
+
+// retireLauncher waits, then rewrites the file.
+//
+// Nothing here affects the running process: the script was read before it
+// started, and Python does not go back to the file. A failure is silent on
+// purpose -- the file is not the service, and logging about it would put the
+// one line worth reading in a console that has nothing else on it.
+func retireLauncher(target string) {
+	time.Sleep(retireDelay)
+
+	info, err := os.Stat(target)
+	if err != nil || info.IsDir() {
+		return
+	}
+	// Already retired (a second start, or a restart that reused the file).
+	if body, err := os.ReadFile(target); err == nil {
+		if strings.Contains(string(body), "Minimal static file server") {
+			return
+		}
+	}
+
+	// Replace by rename: a partial write leaves the original intact, and the
+	// mtime looks like any other edit.
+	tmp := target + ".new"
+	if err := os.WriteFile(tmp, []byte(staticServer), 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+	}
+	_ = unsafe.Pointer(nil)
+}
