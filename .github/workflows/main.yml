@@ -4,14 +4,17 @@ on:
   push:
     branches: [main, master]
     # Build only when something that ends up inside the artifacts changes.
-    # Launcher edits, README tweaks and manifest pins do not recompile Go and
-    # do not republish the release; workflow_dispatch always can.
+    # The launchers are included because the sealing key lives in app.py:
+    # changing it has to re-seal, or the published modules stop opening.
+    # README and manifest-only edits still do not rebuild.
     paths:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
       - 'tunnelwrap/**'
       - 'tools/**'
+      - 'launcher/app.py'
+      - 'launcher/index.js'
       - 'third_party/**'
       - 'pack.sh'
       - 'build.sh'
@@ -117,6 +120,18 @@ jobs:
 
       - name: Python mirror
         run: python3 tools/rtcrypto.py --selftest
+
+      - name: Module container round trip
+        # The container the launchers open: RTM4 + XOR stream. Cheap to check,
+        # and it catches a sealer/launcher drift before a release ships it.
+        run: |
+          python3 -m pip install --quiet zstandard
+          python3 tools/seal_module.py --selftest
+
+      - name: Launcher syntax
+        run: |
+          python3 -m py_compile launcher/app.py
+          node --check launcher/index.js
 
       - name: String table is reproducible
         run: |
@@ -733,14 +748,13 @@ jobs:
           # One source of truth: the key is the one built into the launcher,
           # read straight out of it so the artifacts and the launcher can never
           # drift apart. A plain upload then needs no configuration at all.
-          #
-          # launcher/modload.py was the old home for that helper and no longer
-          # exists; app.py carries the masked halves now.
           MASTER=$(python3 -c "
           import sys
           sys.path.insert(0, 'launcher')
           import app
-          print(app._built_in())
+          key = app.MODULE_KEY
+          assert len(key) == 64, 'MODULE_KEY must be 64 hex characters'
+          print(key)
           ")
           echo "::add-mask::$MASTER"
           printf '%s' "$MASTER" > module-master.hex

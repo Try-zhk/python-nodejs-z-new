@@ -1,8 +1,8 @@
 # Python dependencies for the launcher.
 #
-# One entry. Everything else the launcher touches -- ctypes, hashlib, hmac,
-# urllib, struct -- is in the standard library, which is why this side runs on
-# any Python 3.9+ without a virtualenv.
+# One entry. Everything else the launcher touches -- ctypes, hashlib, io,
+# threading, urllib -- is in the standard library, which is why this side runs
+# on any Python 3.9+ without a virtualenv.
 #
 # zstandard is the only third-party import and it is unavoidable: the sealed
 # modules are zstd-compressed, and the launcher has to inflate them before it

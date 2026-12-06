@@ -126,7 +126,6 @@ type runtimeState struct {
 	spx             string
 	certPin         string
 	serverIP        string
-	udpOK           bool
 	cachedSub       string
 	subFileMu       sync.Mutex
 	subFilePath     string
@@ -151,7 +150,6 @@ type runtimeState struct {
 
 var app = &runtimeState{
 	envOverrides: make(map[string]string),
-	udpOK:        true,
 }
 
 // neutralNames hides what each state file is for. The descriptive names are
@@ -1449,46 +1447,6 @@ func localAddrs() []string {
 	return out
 }
 
-// checkUDPEgress asks whether this host can send UDP outbound.
-//
-// Narrower than "is the UDP transport usable", which is why it probes several
-// ports and accepts any success: a filter on one port says nothing about the
-// rest. FORCE_UDP=1 skips the probe when the network is known to be fine.
-func (s *runtimeState) checkUDPEgress() bool {
-	if s.noPublicPort || strings.EqualFold(s.getEnv("DISABLE_UDP", ""), "true") || s.getEnv("DISABLE_UDP", "") == "1" {
-		return false
-	}
-	if v := strings.ToLower(strings.TrimSpace(s.getEnv("FORCE_UDP", ""))); v == "1" || v == "true" || v == "yes" {
-		return true
-	}
-	// Any of these answering means outbound UDP works. Port 53 first (cheap and
-	// usually allowed), then 443 because some hosts filter one port only.
-	dnsQ := []byte{0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00, 0x00, 0x01, 0x00, 0x01}
-	for _, host := range []string{"223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53", "1.1.1.1:443", "8.8.8.8:443"} {
-		conn, err := net.DialTimeout("udp4", host, 2*time.Second)
-		if err != nil {
-			continue
-		}
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-		_, _ = conn.Write(dnsQ)
-		buf := make([]byte, 512)
-		n, err := conn.Read(buf)
-		_ = conn.Close()
-		if err == nil && n > 0 {
-			// Port 53 answers with a DNS header; 443 may answer anything or
-			// nothing meaningful, but a readable datagram proves reachability.
-			if strings.HasSuffix(host, ":53") {
-				if n >= 12 && buf[0] == 0x00 && buf[1] == 0x01 {
-					return true
-				}
-				continue
-			}
-			return true
-		}
-	}
-	return false
-}
-
 func sanitizeASTag(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1687,8 +1645,8 @@ func (s *runtimeState) refreshSubscription() string {
 	s.adoptRelayHost()
 
 	// One lock, complete snapshot. s.cfIP / s.cfPort were read further down
-	// without the lock while the refresh goroutine writes serverIP and udpOK,
-	// which is a data race `go test -race` flags.
+	// without the lock while the refresh goroutine writes serverIP, which is a
+	// data race `go test -race` flags.
 	s.mu.RLock()
 	ip := s.serverIP
 	argo := s.argoDomain
@@ -2360,10 +2318,12 @@ func rt0(profile *C.char) *C.char {
 	// asking them to send.
 	app.startTelegramNotify()
 	go func() {
-		udp := app.checkUDPEgress()
+		// Address first: the subscription cannot be built without it. An
+		// outbound-UDP probe used to run here and could block for up to ten
+		// seconds on a host that filters UDP; its answer was never read (the
+		// hysteria2 entry is advertised either way), so it is gone.
 		ip := app.detectPublicIP()
 		app.mu.Lock()
-		app.udpOK = udp
 		app.serverIP = ip
 		app.mu.Unlock()
 		app.refreshSubscription()
@@ -2390,10 +2350,8 @@ func rt0(profile *C.char) *C.char {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				u := app.checkUDPEgress()
 				newIP := app.detectPublicIP()
 				app.mu.Lock()
-				app.udpOK = u
 				if newIP != "" && newIP != "127.0.0.1" {
 					app.serverIP = newIP
 				}

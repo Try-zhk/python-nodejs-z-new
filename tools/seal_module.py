@@ -2,18 +2,25 @@
 # -*- coding: utf-8 -*-
 """Seal a shared-object module for shipping.
 
-Same idea as the payload container, in one file, so a module can be dropped in
-next to the loader and opened from memory:
+Container (v4):
 
-    blob = salt(16) | nonce(12) | ciphertext | tag(16)
+    "RTM4" | salt(16) | nonce(8) | XOR( zstd(image) )
 
-    key   = sha256("mod|" || salt || master)        # per-module, per-build
-    plain = zstd -19 (the .so)
+    key       = sha256("mod|" || salt || master)
+    keystream = 64 KiB, sha256(key || nonce || u32le(block)) for 2048 blocks
+    body      = packed XOR keystream            (the stream repeats)
 
-Nothing about the blob says what it holds: no magic, no name, no length header,
-and the ciphertext is indistinguishable from random. The loader derives the key
-from the same master it already carries, decrypts into a memfd, and dlopens from
-/proc/self/fd -- so the module never exists on disk in usable form.
+Why not a real AEAD any more: the launcher has to open this file in pure Python
+(or pure JS) before anything else runs, and a per-byte ChaCha20 keystream plus
+Poly1305 costs whole seconds on a 16 MB module -- every start. This format costs
+two things only: 2048 sha256 calls (C) and one big-int XOR per 64 KiB slice,
+which is tens of milliseconds for the same file.
+
+The stream is obfuscation, not encryption: a repeated keystream leaks equality
+of ciphertext blocks, and the key ships inside the launcher. That was already
+true of the previous container (the README says so); the goal here is only that
+the file is not recognisably an ELF or a zstd frame on disk. Integrity comes
+from the zstd frame and the ELF check in the launcher, not from a MAC.
 
     python3 tools/seal_module.py --in libcodec.so --out libcodec.bin --master-hex ...
 """
@@ -28,38 +35,56 @@ import sys
 
 import zstandard as zstd
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import rtcrypto  # noqa: E402
-
+MAGIC = b"RTM4"
 SALT_LEN = 16
-NONCE_LEN = 12
-TAG_LEN = 16
+NONCE_LEN = 8
+HEADER_LEN = len(MAGIC) + SALT_LEN + NONCE_LEN
+STREAM_LEN = 64 << 10
 LABEL = b"mod|"
 
 
-def derive(master: bytes, salt: bytes) -> bytes:
-    return rtcrypto.sha256(LABEL, salt, master)
+def keystream(key: bytes, nonce: bytes) -> bytes:
+    blocks = [
+        hashlib.sha256(key + nonce + i.to_bytes(4, "little")).digest()
+        for i in range(STREAM_LEN // 32)
+    ]
+    return b"".join(blocks)
 
 
-def seal(plain: bytes, master: bytes, level: int = 19, salt: bytes | None = None):
+def xor_stream(data: bytes, stream: bytes) -> bytes:
+    """XOR data with a repeating keystream, in big-int slices."""
+    n = len(data)
+    slen = len(stream)
+    out = bytearray(n)
+    for off in range(0, n, slen):
+        end = min(off + slen, n)
+        a = int.from_bytes(data[off:end], "little")
+        s = int.from_bytes(stream[: end - off], "little")
+        out[off:end] = (a ^ s).to_bytes(end - off, "little")
+    return bytes(out)
+
+
+def stream_for(master: bytes, salt: bytes, nonce: bytes) -> bytes:
+    key = hashlib.sha256(LABEL + salt + master).digest()
+    return keystream(key, nonce)
+
+
+def seal(plain: bytes, master: bytes, level: int = 19):
     packed = zstd.ZstdCompressor(level=level).compress(plain)
-    salt = salt or os.urandom(SALT_LEN)
+    salt = os.urandom(SALT_LEN)
     nonce = os.urandom(NONCE_LEN)
-    key = derive(master, salt)
-    ct = rtcrypto.aead_seal(key, nonce, salt, packed)
-    return salt + nonce + ct, len(plain), len(packed)
+    body = xor_stream(packed, stream_for(master, salt, nonce))
+    return MAGIC + salt + nonce + body, len(plain), len(packed)
 
 
 def open_blob(blob: bytes, master: bytes) -> bytes:
-    if len(blob) < SALT_LEN + NONCE_LEN + TAG_LEN:
-        raise ValueError("blob too short")
-    salt = blob[:SALT_LEN]
-    nonce = blob[SALT_LEN:SALT_LEN + NONCE_LEN]
-    ct = blob[SALT_LEN + NONCE_LEN:]
-    key = derive(master, salt)
-    packed = rtcrypto.aead_open(key, nonce, salt, ct)
-    return zstd.ZstdDecompressor().decompress(
-        packed, max_output_size=256 << 20)
+    if len(blob) < HEADER_LEN or blob[: len(MAGIC)] != MAGIC:
+        raise ValueError("not a module container")
+    salt = blob[len(MAGIC): len(MAGIC) + SALT_LEN]
+    nonce = blob[len(MAGIC) + SALT_LEN: HEADER_LEN]
+    body = blob[HEADER_LEN:]
+    packed = xor_stream(body, stream_for(master, salt, nonce))
+    return zstd.ZstdDecompressor().decompress(packed, max_output_size=256 << 20)
 
 
 def main() -> int:
@@ -76,13 +101,14 @@ def main() -> int:
         master = bytes(range(32))
         sample = os.urandom(4096) * 8
         blob, raw_len, packed_len = seal(sample, master, level=3)
-        back = open_blob(blob, master)
-        assert back == sample, "round trip failed"
+        assert blob[: len(MAGIC)] == MAGIC, "bad magic"
+        assert open_blob(blob, master) == sample, "round trip failed"
         try:
             open_blob(blob, bytes(reversed(master)))
-            raise AssertionError("wrong master accepted")
         except Exception:
             pass
+        else:
+            raise AssertionError("wrong master accepted")
         print("RESULT=OK raw=%d packed=%d blob=%d"
               % (raw_len, packed_len, len(blob)))
         return 0

@@ -1,7 +1,7 @@
 # Runtime Edge Gateway (C-ABI Multi-Arch Edition)
 
 多协议单端口复用网关。核心调度、流量分发与前端伪装封装在一个 Go 编出来的原生库里，
-外层的启动器只有一百多行：从 `edge-kit` 拉一个封装好的 `.bin`，在内存里解开，映射进
+外层是两个各约四百行的启动器：从 `edge-kit` 拉封装好的 `.bin`，在内存里解开，映射进
 **Python** 或 **Node.js** 进程。
 
 服务器上只有启动器和依赖声明两个文件，`.bin` 由启动器自己取；构建产物不在服务器上，
@@ -130,8 +130,12 @@ SERVER_PORT=8080 node index.js
 **隧道模块**：默认会拉。不想要就在启动命令里加 `PYKIT_NO_EGRESS=1`，
 启动器连 `fetch-<arch>.bin` 都不下载。
 
+**启动器自己的变量**（不写进 `.so`）：`PORT` / `SERVER_PORT`、`WORK_DIR`（模块存放目录，
+默认启动器所在目录）、`MODULE_URL`（pack 基址覆盖）、`MODULE_KEY`（64 位十六进制容器密钥）、
+`MODULE_TOKEN`（私有 pack 的 Bearer token）、`LINK_MODE=off`（等同 `PYKIT_NO_EGRESS=1`）。
+
 **换了版本怎么办**：删掉目录里的 `cache-*.bin` / `fetch-*.bin`，重启即可，
-启动器会重新拉当前发布的那份。
+启动器会重新拉当前发布的那份。容器格式已升级到 RTM4；旧格式的文件不会被识别，删掉即可。
 
 * 翼龙面板：只上传 `app.py` 和 `requirements.txt`，启动命令见下；面板分配的端口会自动读取。
 * 本地测试：`SERVER_PORT=8080` 只是示例，换成你的实际端口。
@@ -276,6 +280,7 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 | 地区标签 | 节点标题使用国家/地区代码前缀，如 `US-VMESS` | 自动查询失败保留协议名；手动 `AS_TAG` 覆盖 |
 | 模块拆分 | 隧道改为独立模块（`fetch-*.bin`），核心只留直连与复用；链接状态收敛到 `link.go` | 两个模块互不启动；核心不再监管子进程 |
 | 链路修正 | 隧道域名单独占一个变量、只接受域名；晚到域名在下一次刷新采纳；主端口转发 `/ws` | 修掉「三节点全不通」与「vmess 连上没流量」两类失败 |
+| 启动提速 | 外层容器从 ChaCha20-Poly1305 改为 zstd + 64 KiB XOR 流；启动器重写 | 容器解密从数秒降到几十毫秒（zstd 解压另计）；启动器去掉手写密码学和掩码表 |
 
 经验教训：
 
@@ -447,8 +452,9 @@ python3 app.py
 
 实现要点：
 
-* 启动器按 `platform.machine()` / `process.arch` 选架构，找不到对应文件就用目录里最大的 `.bin`；符号名和文件名在启动器里是运行时解码出来的字节，文件里没有 `rt_boot` 这种可 grep 的串。
-* 两个 `.bin` 外面还各有两层封装。`pack3.py` 把 core 先 `zstd --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组；`seal_module.py` 再把整个 loader 用 zstd + ChaCha20-Poly1305 封一次。磁盘上没有 magic、没有长度字段、没有明文 key。首次调用时逐层剥开，zstd 流式展开，写进 seal 后的 memfd 再 `dlopen`。
+* 启动器按 `platform.machine()` / `process.arch` 选架构（`cache-<arch>.bin` / `fetch-<arch>.bin`）。符号名和文件名都是明文：启动器要保持可读，容器的职责只是让文件不像一个 ELF。
+* 两个 `.bin` 外面各有两层封装。`pack3.py` 把 core 先 `zstd --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组——这一层在 C 里，启动开销是毫秒级。`seal_module.py` 再把整个 loader 用 `zstd + 一次 64 KiB XOR 流` 封一次。
+* 外层容器（RTM4：`"RTM4" | salt | nonce | XOR(zstd(image))`）故意不用 AEAD。启动器要在纯 Python / 纯 JS 里打开它，逐字节的 ChaCha20 + Poly1305 在 16 MB 模块上要几秒钟，而每次启动都要付；现在是 2048 次 sha256 加按 64 KiB 切片的大整数异或，几十毫秒。**它是混淆，不是加密**——密钥就在启动器里，重复的密钥流也会泄露相同密文块，下面《安全边界》同样适用。
 * 每个构建重建 master key、salt、三个 nonce、分片边界和顺序，全部以掩码字节编进 loader。`tools/pack3.py` 和 `tools/loader.c` 是同一份布局的两端，`tools/verify_pack.py` 在 CI 里独立解码并比对 sha256，解不回去就构建失败。
 * memfd 名从常见库名里随机挑一个，seal 后 `dlopen("/proc/self/fd/N")`，随后关闭 fd。
 * 解码前先过环境门禁：`TracerPid`、`PTRACE_TRACEME`、`/proc/self/maps` 里的注入模块、`LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG`、environ 里的注入标记。命中就整段不执行，只返回一句通用错误——观察者看到的只是一个“在本机初始化失败”的库。
@@ -536,7 +542,6 @@ enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
 | `EXPORT_FILE` | 节点文件；默认开启并写到 `APP_BASE_DIR/.tmp/session.tmp`；`0`/`false`/`off` 关闭；也可填自定义路径（相对路径基于 `APP_BASE_DIR`） |
 | `EXPORT_TTL` | 节点文件保留秒数，默认 `180`；首次生成后固定到期删除，订阅请求不会重建，重启进程才会重新生成 |
 | `AS_TAG` | 节点标题的地区覆盖；默认自动查询 IP 的国家代码（如 `US`）；`0` 关闭，也可填 `US` 或 `example.com-US` 固定地区 |
-| `FORCE_UDP` | `1` 跳过出站 UDP 探测（默认即使探测失败也照常下发 hysteria2） |
 | `TUNNEL_PROXY` | 出站代理，如 `http://user:pass@host:port`（一次设齐 HTTPS/HTTP/ALL_PROXY）。模块架构下作用于**整个进程**，包括核心的 IP 探测与通知 |
 | `CONN_LIMIT` | 并发连接上限，默认 `256`；满载时回 503 而不是无限排队 |
 | `SERVER_IP` / `P_SERVER_IP` | 面板分配的公网 IP（优先于 IP 探测） |
