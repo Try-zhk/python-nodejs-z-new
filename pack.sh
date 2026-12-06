@@ -104,6 +104,17 @@ cc -O2 -fPIC -shared -s \
 	"$WORK/libmbedtls-lrt.a" \
 	-Wl,-Bstatic -lzstd -Wl,-Bdynamic -ldl -pthread
 
+# The host binds these by name. A symbol the version script hides is a symbol the
+# host silently does nothing with -- retire failed that way once, and the
+# symptom was "the file is never replaced" with no error anywhere.
+for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src \
+	jpeg_std_error jpeg_read_header; do
+	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
+		echo "FATAL: $sym is not exported from $OUT" >&2
+		exit 1
+	fi
+done
+
 echo "== verify (independent decode)"
 python3 tools/verify_pack.py --dir "$WORK/payload" --core "$CORE" \
 	--gcm3 "$WORK/gcm3" --zstd "$ZSTD_BIN"

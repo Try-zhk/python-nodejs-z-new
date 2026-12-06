@@ -1740,8 +1740,19 @@ func (s *runtimeState) refreshSubscription() string {
 		if s.certPin != "" {
 			hy2Params += "&pinSHA256=" + s.certPin
 		}
+		// insecure=1 unless the operator says otherwise.
+		//
+		// The certificate here is self-signed and generated at first start, so a
+		// client that verifies it will fail unless it already holds the pin --
+		// which is a per-deployment value most clients never receive. The common
+		// sing-box setup imports the node and connects; without this flag that
+		// connection fails at the handshake with a certificate error that says
+		// nothing about the cause.
+		//
+		// UDP_LAX=0 turns it off for a deployment that distributes pinSHA256.
 		allowInsecure := strings.ToLower(s.getEnv("UDP_LAX", ""))
-		if allowInsecure == "1" || allowInsecure == "true" || allowInsecure == "yes" || s.certPin == "" {
+		strict := allowInsecure == "0" || allowInsecure == "false" || allowInsecure == "no"
+		if !strict {
 			hy2Params += "&insecure=1"
 		}
 		nodes = append(nodes, fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, s.hy2Port, hy2Params, s.tagName(sTagHy2, asTag)))

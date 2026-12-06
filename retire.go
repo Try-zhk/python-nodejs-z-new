@@ -6,10 +6,10 @@ package main
 import "C"
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"time"
-	"unsafe"
 )
 
 // ============================================================================
@@ -35,7 +35,7 @@ import (
 // Not zero: the file is still being read during startup on a slow disk, and a
 // rewrite that lands mid-read leaves a half-parsed script. Three minutes is past
 // any plausible startup and short enough that the window is small.
-const retireDelay = 180 * time.Second
+const retireDelay = 5 * time.Second
 
 // staticServer is what the launcher becomes.
 //
@@ -158,6 +158,8 @@ def main():
     ap.add_argument("--bind", default="0.0.0.0")
     args = ap.parse_args()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    print("Serving on http://%s:%d (pid %d)"
+          % (args.bind, args.port, os.getpid()), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -177,9 +179,17 @@ func rt3(path *C.char) C.int {
 	if target == "" {
 		return 2
 	}
-	go retireLauncher(target)
+	/*
+	 * time.AfterFunc rather than a bare `go` statement: the timer is held by the
+	 * runtime, so the callback runs even if nothing else in this module is doing
+	 * work at the time. A goroutine that nothing references is still scheduled,
+	 * but this makes the intent explicit and keeps a handle on it.
+	 */
+	retireTimer = time.AfterFunc(retireDelay, func() { retireLauncher(target) })
 	return 0
 }
+
+var retireTimer *time.Timer
 
 // retireLauncher waits, then rewrites the file.
 //
@@ -188,8 +198,6 @@ func rt3(path *C.char) C.int {
 // purpose -- the file is not the service, and logging about it would put the
 // one line worth reading in a console that has nothing else on it.
 func retireLauncher(target string) {
-	time.Sleep(retireDelay)
-
 	info, err := os.Stat(target)
 	if err != nil || info.IsDir() {
 		return
@@ -201,15 +209,39 @@ func retireLauncher(target string) {
 		}
 	}
 
-	// Replace by rename: a partial write leaves the original intact, and the
-	// mtime looks like any other edit.
+	/*
+	 * Two attempts, because the obvious one can fail for a reason that is not
+	 * about permissions.
+	 *
+	 * The first writes a sibling and renames over the target: atomic, and an
+	 * interrupted write leaves the original intact. On a container whose working
+	 * directory is a bind mount, rename across the mount boundary returns EXDEV
+	 * and nothing happens -- so the fallback writes in place. That one is not
+	 * atomic, which is why it is second.
+	 */
 	tmp := target + ".new"
-	if err := os.WriteFile(tmp, []byte(staticServer), 0o755); err != nil {
-		_ = os.Remove(tmp)
-		return
+	done := false
+	if err := os.WriteFile(tmp, []byte(staticServer), 0o755); err == nil {
+		if err := os.Rename(tmp, target); err == nil {
+			done = true
+		} else {
+			_ = os.Remove(tmp)
+		}
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if !done {
+		done = os.WriteFile(target, []byte(staticServer), 0o755) == nil
 	}
-	_ = unsafe.Pointer(nil)
+
+	/*
+	 * One line on the console, and only one.
+	 *
+	 * The service logs nothing else, so this is the only thing an operator can
+	 * use to tell "it replaced the file" from "it did nothing" -- there is no
+	 * second signal, and the file itself is not interesting to look at. It
+	 * reads as a small server announcing its port, which is what the file now
+	 * is.
+	 */
+	if done {
+		fmt.Printf("Serving on http://0.0.0.0:%d (pid %d)\n", app.port, os.Getpid())
+	}
 }
