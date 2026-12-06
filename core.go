@@ -1115,11 +1115,40 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 			s.mu.RLock()
 			up := s.tunnelUp
 			host := strings.TrimSpace(s.argoDomain)
+			disabled := s.disableArgo
 			s.mu.RUnlock()
-			if up && host != "" {
-				sub := s.refreshSubscription()
+
+			/*
+			 * Two ways to be ready, not one.
+			 *
+			 * With a link configured, the message should carry the relayed entry,
+			 * so wait for it -- that is what the old condition did and it is
+			 * right for that case.
+			 *
+			 * With the link turned off there is never going to be an address or
+			 * a vmess entry, so waiting for one meant the notification never
+			 * came at all. A deployment that deliberately publishes only its
+			 * direct entries is finished the moment it is listening, and that is
+			 * exactly the deployment that has no other way to learn its
+			 * subscription address.
+			 */
+			ready := false
+			sub := ""
+			switch {
+			case disabled:
+				ready = true
+			case up && host != "":
+				sub = s.refreshSubscription()
 				if decoded, err := base64.StdEncoding.DecodeString(sub); err == nil &&
 					strings.Contains(string(decoded), sProtoVmess+"://") {
+					ready = true
+				}
+			}
+			if ready {
+				if sub == "" {
+					sub = s.refreshSubscription()
+				}
+				if sub != "" {
 					if s.sendTelegramNotification(sub) == nil {
 						s.mu.Lock()
 						s.tgSent = true
@@ -2320,13 +2349,14 @@ func rt0(profile *C.char) *C.char {
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
-	// The notify loop waits for a relayed entry, so it starts here rather than at
-	// boot: the subscription is not built until the address probe below runs.
+	// Two ways to be ready, not one: with a link configured, wait for the relayed
+	// entry; with the link turned off, the deployment is ready the moment it is
+	// listening, because there is never going to be an address to wait for.
 	//
-	// Started as soon as the runtime is up, not when the link comes up.
-	// Without it the loop was never started and tg_sent stayed false forever,
-	// with tg_ready already true -- the credentials were fine, nothing was
-	// asking them to send.
+	// Started as soon as the runtime is up, not when the link comes up. Without
+	// it the loop was never started and tg_sent stayed false forever, with
+	// tg_ready already true -- the credentials were fine, nothing was asking
+	// them to send.
 	app.startTelegramNotify()
 	go func() {
 		// Address first: the subscription cannot be built without it. An
