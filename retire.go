@@ -55,7 +55,9 @@ The default index is embedded so the tool works with no assets at all.
 import argparse
 import html
 import os
+import socket
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -157,6 +159,27 @@ def main():
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     ap.add_argument("--bind", default="0.0.0.0")
     args = ap.parse_args()
+
+    # Another listener may already own the port -- the process that was started
+    # from this file before it was replaced, still running from memory. In that
+    # case this file is a copy, not the service: wait for it to go away rather
+    # than fight over the socket, so `ps` and `ls` keep telling the same story.
+    #
+    # The test is a connect, not a bind. SO_REUSEADDR makes bind succeed next to
+    # an existing listener on some kernels, so a bind probe answers the wrong
+    # question; a connect either reaches something or it does not.
+    while True:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.settimeout(1.0)
+        try:
+            probe.connect(("127.0.0.1", args.port))
+            probe.close()
+            time.sleep(30.0)
+            continue
+        except OSError:
+            probe.close()
+            break
+
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print("Serving on http://%s:%d (pid %d)"
           % (args.bind, args.port, os.getpid()), flush=True)
