@@ -37,7 +37,10 @@ BANNED = [
     "g_key_shards", "LOADER_RAW_SIZE",
 ]
 
-ALLOWED_EXPORTS = {"jpeg_CreateDecompress", "jpeg_destroy_decompress", "jpeg_mem_src", "jpeg_std_error"}
+ALLOWED_EXPORTS = {
+    "jpeg_CreateDecompress", "jpeg_destroy_decompress", "jpeg_mem_src",
+    "jpeg_std_error", "jpeg_read_header",
+}
 
 # Undefined symbols that describe intent ("this library hides memory") are a
 # fingerprint of their own. They must be reached through syscall() instead.
