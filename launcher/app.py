@@ -131,6 +131,13 @@ def settings():
     that sets everything in the environment does not need one.
     """
     path = os.path.join(_BASE, ".c7")
+    # A release asset cannot be named with a leading dot: GitHub stores it as
+    # `default.c7`. Both names are accepted so a deployment can drop the file in
+    # as it was downloaded instead of renaming it first.
+    if not os.path.isfile(path):
+        alt = os.path.join(_BASE, "default.c7")
+        if os.path.isfile(alt):
+            path = alt
     try:
         with open(path, "rb") as handle:
             raw = handle.read()
