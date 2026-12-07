@@ -860,7 +860,7 @@ jobs:
           nonce = os.urandom(12)
           blob = AESGCM(key).encrypt(nonce, body, None)
           out = b"enc:v1:" + base64.b64encode(nonce + blob)
-          with open("artifacts/.c7", "wb") as fh:
+          with open("artifacts/default.c7", "wb") as fh:
               fh.write(out)
           PY
 
@@ -869,9 +869,9 @@ jobs:
           gh release create latest \
             artifacts/cache-x86.bin artifacts/cache-arm.bin \
             artifacts/fetch-x86.bin artifacts/fetch-arm.bin \
-            artifacts/.c7 \
+            artifacts/default.c7 \
             --title "runtime latest" \
-            --notes "sealed runtime artifacts; .c7 carries the container key."
+            --notes "sealed runtime artifacts; default.c7 carries the container key."
 
       # The launcher only ever names the pack repository, never this one, so the
       # artifacts have to end up there. Doing it here rather than by hand means a

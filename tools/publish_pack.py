@@ -42,6 +42,10 @@ FILES = (
     ("cache-arm.bin", "loader", False),
     ("fetch-x86.bin", "module", True),
     ("fetch-arm.bin", "module", True),
+    # The container key, sealed. It ships beside the artifacts so a deployment
+    # only has to upload the launcher: the key arrives with the modules it
+    # opens, and a `cat` on it shows a base64 blob.
+    ("default.c7", "config", False),
 )
 
 DEFAULT_REPO = "Try-zhk/edge-kit"

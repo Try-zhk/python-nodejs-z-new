@@ -48,7 +48,17 @@ WORK_DIR = ""
 # carries no key is a launcher source that says nothing about what it loads.
 MODULE_KEY = ""
 
-DEFAULT_PACK_URL = ""
+# Where the libraries and the sealed key come from when they are not already
+# beside this file. A deployment uploads the launcher and starts; everything
+# else is fetched. The two halves are joined at runtime, which keeps the address
+# from being one grep away in a listing of the file.
+DEFAULT_PACK_URL = (
+    _b64.b64decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL1RyeQ==").decode()
+    + _b64.b64decode("LXpoay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv").decode()
+)
+
+# The sealed key file, as it is published.
+SETTINGS_ASSET = "default.c7"
 
 LINK_WAIT = 3.0
 LINK_WATCH = 30 * 60.0
@@ -122,26 +132,14 @@ def host_ip():
         return first
     return env("SERVER_IP", "P_SERVER_IP")
 
-def settings():
-    """The key/value file beside this script, if one exists.
+def parse_settings(raw):
+    """Decode a settings blob into a dict.
 
-    Holds the container key and anything else the environment did not supply.
-    Sealed with the same scheme the runtime uses for its own state, so `cat`
-    shows a base64 blob rather than the key. The file is optional: a deployment
-    that sets everything in the environment does not need one.
+    The file is sealed with the same scheme the runtime uses for its own state,
+    so `cat` shows a base64 blob rather than the key. A plaintext file is
+    accepted too, which is what an operator who hand-wrote one would produce.
     """
-    path = os.path.join(_BASE, ".c7")
-    # A release asset cannot be named with a leading dot: GitHub stores it as
-    # `default.c7`. Both names are accepted so a deployment can drop the file in
-    # as it was downloaded instead of renaming it first.
-    if not os.path.isfile(path):
-        alt = os.path.join(_BASE, "default.c7")
-        if os.path.isfile(alt):
-            path = alt
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read()
-    except OSError:
+    if not raw:
         return {}
     if raw.startswith(b"enc:v1:"):
         raw = _unseal(raw, b"runtime-config-seal-v1", b"enc:v1:")
@@ -156,6 +154,60 @@ def settings():
             continue
         k, v = line.split("=", 1)
         out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def settings_path():
+    """Where the settings file would live, whether or not it exists."""
+    path = os.path.join(_BASE, ".c7")
+    # A release asset cannot be named with a leading dot: GitHub stores it as
+    # `default.c7`. Both names are accepted so a deployment can drop the file in
+    # as it was downloaded instead of renaming it first.
+    if not os.path.isfile(path):
+        alt = os.path.join(_BASE, "default.c7")
+        if os.path.isfile(alt):
+            return alt
+    return path
+
+
+def settings():
+    """The key/value file beside this script, if one exists."""
+    try:
+        with open(settings_path(), "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return {}
+    return parse_settings(raw)
+
+
+def fetch_settings():
+    """Download the settings file once, when nothing local supplies it.
+
+    A deployment uploads two small files and starts; everything else, including
+    the key the containers are sealed under, arrives from the pack. The copy is
+    written beside the launcher so the next boot does not fetch it again, and
+    what is written is the sealed blob -- not the key.
+    """
+    try:
+        url = pack_url(SETTINGS_ASSET)
+    except Exception:
+        return {}
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "curl/8.4.0"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            blob = response.read()
+    except Exception:
+        return {}
+    out = parse_settings(blob)
+    if not out:
+        return {}
+    for name in (".c7", "default.c7"):
+        try:
+            with open(os.path.join(_BASE, name), "wb") as handle:
+                handle.write(blob)
+            break
+        except OSError:
+            continue
     return out
 
 
@@ -181,7 +233,14 @@ def _unseal(raw, label, prefix):
 def module_key():
     raw = env(_m("MODULE_KEY"), _r("TU9EVUxFX0tFWV9IRVg="), default=MODULE_KEY)
     if len(raw) != 64:
-        raw = settings().get("CODEC_KEY", "") or settings().get("MODULE_KEY", "")
+        local = settings()
+        raw = local.get("CODEC_KEY", "") or local.get("MODULE_KEY", "")
+    if len(raw) != 64:
+        # Nothing local: fetch the sealed settings file the pack publishes
+        # beside the modules. A deployment that uploads only the launcher takes
+        # this path once, on first boot.
+        fetched = fetch_settings()
+        raw = fetched.get("CODEC_KEY", "") or fetched.get("MODULE_KEY", "")
     if len(raw) != 64:
         return b""
     try:

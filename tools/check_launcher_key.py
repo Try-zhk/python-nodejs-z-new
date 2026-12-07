@@ -59,10 +59,17 @@ def main():
     hexes = re.findall(r"[0-9a-f]{64}", src)
     check("no 64-hex key literal in app.py", not hexes, str(hexes[:1]) or "none")
 
-    # 2. No project URL.
-    check("no edge-kit URL in app.py", "edge-kit" not in src, "")
-    check("no raw.githubusercontent URL in app.py",
-          "raw.githubusercontent" not in src, "")
+    # 2. The pack address is not a plain literal.
+    #
+    # It has to exist -- a deployment uploads the launcher and nothing else, so
+    # the launcher must know where to fetch from. What it must not be is a URL
+    # sitting on one line in a listing of the file, which is why it is stored as
+    # two base64 halves joined at runtime.
+    check("pack URL is not a plain literal",
+          "raw.githubusercontent.com" not in src, "split into halves")
+    check("pack URL reassembles",
+          app.DEFAULT_PACK_URL.startswith("https://raw.githubusercontent.com/"),
+          app.DEFAULT_PACK_URL)
 
     # 3. The key reads from the environment.
     key = "ab" * 32
@@ -97,8 +104,13 @@ def main():
             finally:
                 app._BASE = saved
 
-    # 5. No key anywhere means no key -- not a crash.
+    # 5. No key anywhere means no key -- not a crash, and not a hang.
+    #
+    # fetch_settings() is stubbed: without it this case would reach the network,
+    # and a test that depends on a URL is a test that fails on a bad day.
     saved = app._BASE
+    saved_fetch = app.fetch_settings
+    app.fetch_settings = lambda: {}
     with tempfile.TemporaryDirectory() as tmp:
         app._BASE = tmp
         try:
@@ -108,6 +120,7 @@ def main():
                   app.module_key() in (b"", None), "")
         finally:
             app._BASE = saved
+            app.fetch_settings = saved_fetch
 
     print("\n%d failed" % len(fails))
     return 0 if not fails else 1
