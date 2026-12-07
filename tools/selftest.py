@@ -311,7 +311,13 @@ def main():
                         raise SystemExit(
                             "sealed subscription file still exposes %s"
                             % marker.decode())
-                if b"vless://" not in raw_sub and b"vmess://" not in raw_sub:
+                # The HTTP body is the base64 of the node list, so the markers
+                # are inside the decoded text, not the wire bytes.
+                try:
+                    decoded = base64.b64decode(raw_sub.strip(), validate=False)
+                except Exception:
+                    decoded = b""
+                if b"vless://" not in decoded and b"vmess://" not in decoded:
                     raise SystemExit("HTTP body carries no node")
             elif file_body != raw_sub:
                 raise SystemExit("subscription file differs from HTTP body")
