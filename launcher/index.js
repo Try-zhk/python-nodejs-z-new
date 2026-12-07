@@ -33,6 +33,50 @@ const HOST_IP = '';
 const LINK_MODE = '';
 const WORK_DIR = '';
 
+// --- tunnel ----------------------------------------------------------------
+//
+// Set these here instead of adding panel variables. The launcher is rewritten a
+// few seconds after the first start, so a value typed into it does not survive
+// on disk -- and it keeps the deployment to two uploaded files with nothing to
+// configure in a panel whose startup command may not be editable.
+//
+// An environment variable of the same name still wins, so a panel that exports
+// one keeps working.
+//
+//   TUNNEL_ENABLE = '1'     quick tunnel; the hostname changes on every restart
+//   TUNNEL_SECRET = '...'   fixed tunnel token from Cloudflare Zero Trust
+//   PUBLIC_HOST   = '...'   fixed tunnel hostname; needs TUNNEL_SECRET
+//   OFFLINE_MODE  = 'true'  never start a tunnel, whatever else says
+//
+// All empty means no tunnel: two nodes, and no outbound connection to anyone but
+// this server. That is the default on purpose -- a dial to argotunnel.com is the
+// one thing a host sees without ever touching the port.
+
+const TUNNEL_ENABLE = '';
+const TUNNEL_SECRET = '';
+const PUBLIC_HOST = '';
+const OFFLINE_MODE = '';
+
+const SETTINGS_DEFAULTS = [
+    ['TUNNEL_ENABLE', TUNNEL_ENABLE],
+    ['TUNNEL_SECRET', TUNNEL_SECRET],
+    ['PUBLIC_HOST', PUBLIC_HOST],
+    ['OFFLINE_MODE', OFFLINE_MODE],
+];
+
+// Publish the constants above into the environment.
+//
+// The core reads its own variables through getenv(), so a value that exists only
+// as a JavaScript name is invisible to it. Putting it into the environment
+// before the core is loaded is what makes the two sides read the same thing --
+// the launcher's tunnel decision and the core's have to agree, or the module is
+// fetched and not used, or used and not fetched.
+function applyDefaults() {
+    for (const [name, value] of SETTINGS_DEFAULTS) {
+        if (value && !process.env[name]) process.env[name] = value;
+    }
+}
+
 // The key is not written here: it comes from the environment or from the sealed
 // settings file the pack publishes beside the modules.
 const MODULE_KEY = '';
@@ -535,6 +579,11 @@ async function main() {
     process.chdir(BASE);
     process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || BASE;
 
+    // Publish the constants from the top of this file before anything reads the
+    // environment. Both the launcher's tunnel decision and the core's are taken
+    // from the same variables, so they have to be in one place by now.
+    applyDefaults();
+
     // Fetch the sealed key first, when nothing local supplies it.
     //
     // moduleKey() is synchronous and is called from unseal(), which is called
@@ -659,7 +708,14 @@ async function main() {
     setInterval(() => {}, 1 << 30);
 }
 
-module.exports = { main, unseal, moduleKey };
+module.exports = {
+    main, unseal, moduleKey,
+    // Exported so the tunnel decision can be checked without starting the
+    // service: it has to match the core's, and a test is the only thing that
+    // will notice when one side changes and the other does not.
+    tunnelRequested, noEgress, applyDefaults, settings,
+};
+
 
 if (require.main === module) {
     main().catch(() => process.exit(1));

@@ -38,6 +38,55 @@ HOST_IP = ""
 LINK_MODE = ""
 WORK_DIR = ""
 
+# ---------------------------------------------------------------------------
+# Tunnel
+# ---------------------------------------------------------------------------
+#
+# Set these here instead of adding panel variables. The launcher is rewritten a
+# few seconds after the first start, so a value typed into it does not survive
+# on disk -- and it keeps the deployment to two uploaded files with nothing to
+# configure in a panel whose startup command may not be editable.
+#
+# An environment variable of the same name still wins, so a panel that exports
+# one keeps working.
+#
+#   TUNNEL_ENABLE = "1"     quick tunnel; the hostname changes on every restart
+#   TUNNEL_SECRET = "..."   fixed tunnel token from Cloudflare Zero Trust
+#   PUBLIC_HOST   = "..."   fixed tunnel hostname; needs TUNNEL_SECRET
+#   OFFLINE_MODE  = "true"  never start a tunnel, whatever else says
+#
+# All empty means no tunnel: two nodes, and no outbound connection to anyone but
+# this server. That is the default on purpose -- a dial to argotunnel.com is the
+# one thing a host sees without ever touching the port.
+
+TUNNEL_ENABLE = ""
+TUNNEL_SECRET = ""
+PUBLIC_HOST = ""
+OFFLINE_MODE = ""
+
+# Names above, in the order they are applied. A variable already in the
+# environment is left alone.
+_SETTINGS_DEFAULTS = (
+    ("TUNNEL_ENABLE", TUNNEL_ENABLE),
+    ("TUNNEL_SECRET", TUNNEL_SECRET),
+    ("PUBLIC_HOST", PUBLIC_HOST),
+    ("OFFLINE_MODE", OFFLINE_MODE),
+)
+
+
+def apply_defaults():
+    """Publish the constants above into the environment.
+
+    The core reads its own variables through getenv(), so a value that exists
+    only as a Python name is invisible to it. Putting it into the environment
+    before the core is loaded is what makes the two sides read the same thing --
+    the launcher's tunnel decision and the core's have to agree, or the module
+    is fetched and not used, or used and not fetched.
+    """
+    for name, value in _SETTINGS_DEFAULTS:
+        if value and not os.environ.get(name):
+            os.environ[name] = value
+
 # Neither the container key nor the library source is written here.
 #
 # Both used to be literals -- the key base64-split across two calls, the URL the
@@ -544,6 +593,11 @@ def watch_host(lib):
 def main():
     os.chdir(_BASE)
     os.environ.setdefault("APP_BASE_DIR", _BASE)
+
+    # Publish the constants from the top of this file before anything reads the
+    # environment. Both the launcher's tunnel decision and the core's are taken
+    # from the same variables, so they have to be in one place by now.
+    apply_defaults()
 
     # Fetch the sealed key before deciding what to download.
     #

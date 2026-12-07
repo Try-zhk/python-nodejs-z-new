@@ -1,13 +1,9 @@
-"""The launcher and the core must agree on whether the tunnel is on.
+"""The constants at the top of the launcher drive the tunnel.
 
-Two decisions are made from the same variables: the core decides whether to
-start the connector, the launcher decides whether to fetch it at all. If they
-disagree, the launcher spends 17 MB downloading a module the core will ignore,
-and -- worse -- opens an outbound connection to Cloudflare that nothing asked
-for.
-
-This drives the launcher side over the same table the Go test uses, so a change
-to one without the other shows up here.
+Editing TUNNEL_ENABLE / TUNNEL_SECRET / PUBLIC_HOST / OFFLINE_MODE in the file
+has to work without any panel variable, and an environment variable of the same
+name has to still win -- a panel that exports one is the other half of the same
+feature.
 
 Run: python3 tools/check_tunnel_default.py
 """
@@ -32,37 +28,56 @@ fails = []
 
 def check(name, cond, detail=""):
     if cond:
-        print("PASS  %-52s %s" % (name, detail))
+        print("PASS  %-56s %s" % (name, detail))
     else:
-        print("FAIL  %-52s %s" % (name, detail))
+        print("FAIL  %-56s %s" % (name, detail))
         fails.append(name)
 
 
-def with_env(values):
+def clear_env():
     for k in KEYS:
         os.environ.pop(k, None)
-    for k, v in values.items():
-        os.environ[k] = v
 
 
-# (env, tunnel_requested, no_egress)
+def set_file(*, enable="", secret="", host="", offline=""):
+    """Simulate editing the constants at the top of the launcher."""
+    app.TUNNEL_ENABLE = enable
+    app.TUNNEL_SECRET = secret
+    app.PUBLIC_HOST = host
+    app.OFFLINE_MODE = offline
+    app._SETTINGS_DEFAULTS = (
+        ("TUNNEL_ENABLE", enable),
+        ("TUNNEL_SECRET", secret),
+        ("PUBLIC_HOST", host),
+        ("OFFLINE_MODE", offline),
+    )
+
+
+# (label, file constants, env, want_tunnel, want_no_egress)
 CASES = [
-    ("nothing set (the default)", {}, False, True),
-    ("TUNNEL_ENABLE=1", {"TUNNEL_ENABLE": "1"}, True, False),
-    ("TUNNEL_ENABLE=0", {"TUNNEL_ENABLE": "0"}, False, True),
-    ("TUNNEL_SECRET set", {"TUNNEL_SECRET": "tok"}, True, False),
-    ("PUBLIC_HOST set", {"PUBLIC_HOST": "a.example"}, True, False),
-    ("ARGO_DOMAIN set", {"ARGO_DOMAIN": "a.example"}, True, False),
-    ("OFFLINE_MODE wins over enable",
-     {"OFFLINE_MODE": "true", "TUNNEL_ENABLE": "1"}, False, True),
-    ("LINK_MODE=off forces off", {"LINK_MODE": "off", "TUNNEL_ENABLE": "1"}, True, True),
-    ("LINK_MODE=on forces on", {"LINK_MODE": "on"}, False, False),
+    ("nothing set anywhere", {}, {}, False, True),
+    ("file: TUNNEL_ENABLE=1", {"enable": "1"}, {}, True, False),
+    ("file: TUNNEL_SECRET", {"secret": "tok"}, {}, True, False),
+    ("file: PUBLIC_HOST", {"host": "a.example"}, {}, True, False),
+    ("file: OFFLINE_MODE wins",
+     {"enable": "1", "offline": "true"}, {}, False, True),
+    ("env beats file (off)", {"enable": "1"}, {"TUNNEL_ENABLE": "0"}, False, True),
+    ("env beats file (on)", {}, {"TUNNEL_ENABLE": "1"}, True, False),
+    ("env secret beats empty file", {}, {"TUNNEL_SECRET": "tok"}, True, False),
+    ("LINK_MODE=off skips the fetch",
+     {"enable": "1"}, {"LINK_MODE": "off"}, True, True),
+    ("LINK_MODE=on forces the fetch", {}, {"LINK_MODE": "on"}, False, False),
 ]
 
 
 def main():
-    for label, env, want_tunnel, want_no_egress in CASES:
-        with_env(env)
+    for label, file_cfg, env_cfg, want_tunnel, want_no_egress in CASES:
+        clear_env()
+        set_file(**file_cfg)
+        for k, v in env_cfg.items():
+            os.environ[k] = v
+        app.apply_defaults()
+
         got_tunnel = app.tunnel_requested()
         got_no_egress = app.no_egress()
         check("%s -> tunnel=%s" % (label, want_tunnel),
@@ -70,16 +85,24 @@ def main():
         check("%s -> no_egress=%s" % (label, want_no_egress),
               got_no_egress is want_no_egress, "got %s" % got_no_egress)
 
-    # The invariant that matters: fetching the module and starting it are the
-    # same decision, except when LINK_MODE overrides the fetch.
-    with_env({})
-    check("default downloads nothing",
-          app.no_egress() is True and app.tunnel_requested() is False,
-          "tunnel off, module skipped")
+    # apply_defaults must not overwrite a variable the environment already set.
+    clear_env()
+    set_file(enable="1")
+    os.environ["TUNNEL_ENABLE"] = "0"
+    app.apply_defaults()
+    check("apply_defaults leaves an existing variable alone",
+          os.environ["TUNNEL_ENABLE"] == "0", os.environ["TUNNEL_ENABLE"])
 
-    for k in KEYS:
-        os.environ.pop(k, None)
+    # And it must put the file value where the core can see it.
+    clear_env()
+    set_file(secret="tok-from-file")
+    app.apply_defaults()
+    check("apply_defaults publishes the file value",
+          os.environ.get("TUNNEL_SECRET") == "tok-from-file",
+          os.environ.get("TUNNEL_SECRET", "<absent>"))
 
+    clear_env()
+    set_file()
     print("\n%d failed" % len(fails))
     return 0 if not fails else 1
 

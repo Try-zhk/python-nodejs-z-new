@@ -134,6 +134,18 @@ jobs:
           python3 -m py_compile launcher/app.py
           node --check launcher/index.js
 
+      - name: Launcher tunnel decision
+        # The launcher decides whether the 17 MB tunnel module is fetched; the
+        # core decides whether to start it. A change to one without the other
+        # leaves a deployment downloading something it will not use, or using
+        # something it did not download. Both launchers are checked against the
+        # same table.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet zstandard
+          python3 tools/check_tunnel_default.py
+          node tools/check_tunnel_node.js
+
       - name: String table is reproducible
         run: |
           set -euo pipefail
