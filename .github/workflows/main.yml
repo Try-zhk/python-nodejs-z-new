@@ -594,7 +594,7 @@ jobs:
                           self.end_headers()
                           self.wfile.write(b"{}")
                           return
-                  hits.append((self.path, body[:200]))
+                  hits.append((self.path, body))
                   self.send_response(200)
                   self.send_header("Content-Length", "2")
                   self.end_headers()
