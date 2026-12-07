@@ -4,8 +4,9 @@ on:
   push:
     branches: [main, master]
     # Build only when something that ends up inside the artifacts changes.
-    # The launchers are included because the sealing key lives in app.py:
-    # changing it has to re-seal, or the published modules stop opening.
+    # The launchers are still watched: they no longer carry the sealing key,
+    # but a launcher that cannot open the modules it ships beside is a broken
+    # release, and the smoke test in the `so` job is what catches that.
     # README and manifest-only edits still do not rebuild.
     paths:
       - '**.go'
@@ -238,8 +239,11 @@ jobs:
           if argo == "false":
               vals["OFFLINE_MODE"] = "true"
           elif argo == "true":
+              # Only TUNNEL_ENABLE here. OFFLINE_MODE overrides it in
+              # tunnelRequested(), so writing both would leave the tunnel off
+              # even when the box is ticked -- which is exactly what a stray
+              # copy of the line above did once.
               vals["TUNNEL_ENABLE"] = "1"
-              vals["OFFLINE_MODE"] = "true"
 
           pairs = {
               "IN_ARGO_AUTH": "TUNNEL_SECRET",
@@ -382,8 +386,12 @@ jobs:
           SO="$PWD/librt-${{ matrix.arch }}.so"
           for port in 18099 19099; do
             echo "== attempt on port $port"
+            # ARGO_ENABLED drives which phases selftest.sh runs, not whether
+            # this build can open a tunnel -- the module is always built. It is
+            # pinned here rather than wired to the checkbox so both phases run
+            # on every build, whatever the operator ticked.
             if SO="$SO" PORT="$port" WORK="$PWD/work" \
-               ARGO_ENABLED="${{ inputs.enable_argo }}" \
+               ARGO_ENABLED=true \
                bash tools/selftest.sh; then
               exit 0
             fi
@@ -537,11 +545,11 @@ jobs:
           PY
 
       - name: Telegram notify reaches the API (local capture)
-        # A no-tunnel build never sends: the notify loop waits for a
-        # vmess node, which can only exist once a hostname is published.
-        # The hostname is what the launcher hands over after cf_host(); the
-        # client itself is a separate module and is not started here.
-        if: ${{ github.event_name == 'push' || inputs.enable_argo != true }}
+        # The notify loop waits for a relayed node, which only exists once a
+        # hostname is published. This step supplies ARGO_DOMAIN itself, so it
+        # exercises that path regardless of what the build default says -- and
+        # the tunnel is opt-in now, so gating on the checkbox would skip it on
+        # every ordinary run.
         env:
           SERVER_PORT: "18140"
           ARGO_DOMAIN: "selftest-quick.trycloudflare.com"
@@ -771,6 +779,11 @@ jobs:
       - name: Smoke the sealed module in this process
         run: |
           set -euo pipefail
+          # The key is not in the launcher any more: it is generated per build
+          # and shipped in the settings file. This step hands it over the way a
+          # deployment does, through the environment, so the loader path it
+          # exercises is the one that runs in production.
+          export MODULE_KEY="$(cat module-master.hex)"
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "launcher")
@@ -792,14 +805,16 @@ jobs:
   release:
     name: Publish Release
     needs: [crypto, pack, e2e, so]
-    # A no-tunnel build must not become `latest`: its payload cannot open a
-    # tunnel at all. Artifacts stay on the run page for that variant.
-    # A no-tunnel build must not become `latest`: its payload cannot open a
-    # tunnel at all. `null != false` is false in GitHub expressions, so the
-    # event name is checked first.
+    # Every variant publishes on main.
+    #
+    # This used to skip the release when the tunnel was disabled, on the theory
+    # that such a build "cannot open a tunnel at all". That is no longer true:
+    # the tunnel module is built by the `so` job whatever the checkbox says, and
+    # `enable_argo` only sets the compiled default for TUNNEL_ENABLE. A
+    # no-tunnel build is the normal case now -- the tunnel is opt-in -- so
+    # gating the release on it would mean nothing ever shipped.
     if: >-
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-      && (github.event_name == 'push' || inputs.enable_argo != true)
+      github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

@@ -301,7 +301,19 @@ def main():
             wait_for("subscription file", lambda: os.path.exists(sub_file), 5)
             with open(sub_file, "rb") as fh:
                 file_body = fh.read()
-            if file_body != raw_sub:
+            # The file on disk is sealed (enc:v2), so it is not the same bytes
+            # as the HTTP body -- that is the point of sealing it. What has to
+            # hold is the security property: the node list is readable over
+            # HTTP and not readable on disk.
+            if file_body.startswith(b"enc:v2:"):
+                for marker in (b"vless://", b"vmess://", b"hysteria2://"):
+                    if marker in file_body:
+                        raise SystemExit(
+                            "sealed subscription file still exposes %s"
+                            % marker.decode())
+                if b"vless://" not in raw_sub and b"vmess://" not in raw_sub:
+                    raise SystemExit("HTTP body carries no node")
+            elif file_body != raw_sub:
                 raise SystemExit("subscription file differs from HTTP body")
             if (os.stat(sub_file).st_mode & 0o777) != 0o600:
                 raise SystemExit("subscription file mode is not 0600")
