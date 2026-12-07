@@ -1306,11 +1306,11 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	b.WriteString(heading)
 	b.WriteString("\n\n")
 	if link := s.subscriptionURL(); link != "" {
-		b.WriteString("鐠併垽妲?\n<pre>")
+		b.WriteString("订阅:\n<pre>")
 		b.WriteString(html.EscapeString(link))
 		b.WriteString("</pre>\n\n")
 	}
-	b.WriteString("閼哄倻鍋?\n<pre>")
+	b.WriteString("节点:\n<pre>")
 	b.WriteString(subscription)
 	b.WriteString("</pre>")
 	body := b.String()
@@ -1412,7 +1412,7 @@ func hostIP() string {
 
 func (s *runtimeState) detectPublicIP() string {
 	privateFallback := ""
-	// Pterodactyl ("缂堝ジ绶抽棃銏℃緲") hands the allocation to the egg as SERVER_IP /
+	// Pterodactyl ("Pterodactyl panel") hands the allocation to the egg as SERVER_IP /
 	// SERVER_PORT, and some forks use P_SERVER_IP or ALLOCATION_IP. Without
 	// these the runtime had no idea what address to publish and fell through to
 	// an external IP lookup -- which is both unnecessary and, on a panel host
@@ -2200,8 +2200,8 @@ const defaultIndexHTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Kestrel Studio 閳?Independent digital design, typography, and frontend engineering.">
-  <title>Kestrel 閳?Digital Design &amp; Systems</title>
+  <meta name="description" content="Kestrel Studio — Independent digital design, typography, and frontend engineering.">
+  <title>Kestrel — Digital Design &amp; Systems</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23141517'/><path d='M10 10h4v12h-4zM16 16l6-6v4.5L18.5 18 22 21.5V26l-6-6z' fill='%23F7F7F5'/></svg>">
   <style>
     :root { --bg:#F6F5F1; --surface:#FFFFFF; --surface-alt:#EFECE6; --text:#16171A; --text-muted:#646872; --border:rgba(22,23,26,0.09); --border-strong:rgba(22,23,26,0.18); --accent:#2457F5; --glass:rgba(246,245,241,0.78); --shadow:0 12px 32px -12px rgba(22,23,26,0.08); --radius:14px; --font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; --font-serif:Georgia,"Times New Roman",serif; --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --transition:0.28s cubic-bezier(0.22,1,0.36,1); }
@@ -2321,7 +2321,7 @@ const defaultIndexHTML = `<!DOCTYPE html>
       tick();setInterval(tick,15000);
       document.getElementById('themeToggle').addEventListener('click',()=>{root.setAttribute('data-theme',root.getAttribute('data-theme')==='dark'?'light':'dark');});
       document.getElementById('copyEmailBtn').addEventListener('click',()=>{if(navigator.clipboard)navigator.clipboard.writeText('hello@kestrel.studio');toast.textContent='Copied: hello@kestrel.studio';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2000);});
-      const db={p1:{k:'CASE STUDY',t:'Helios Observatory',b:'Browser-based workstation capable of plotting multi-channel environmental telemetry at 60fps.'},p2:{k:'CASE STUDY',t:'Nordic Mono Specimen',b:'Interactive specimen demonstrating optical sizing and tabular alignment across variable axes.'},e1:{k:'JOURNAL',t:'Against bloat',b:'By leaning on native CSS and lightweight inline SVGs, software becomes faster and trivial to archive.'},e2:{k:'JOURNAL',t:'Tabular numerals',b:'Enabling tabular numerals stabilizes columns so numeric metrics read cleanly at a glance.'},c:{k:'INQUIRIES',t:'Start a conversation',b:'Direct email: hello@kestrel.studio 閳?We typically respond within two business days.'}};
+      const db={p1:{k:'CASE STUDY',t:'Helios Observatory',b:'Browser-based workstation capable of plotting multi-channel environmental telemetry at 60fps.'},p2:{k:'CASE STUDY',t:'Nordic Mono Specimen',b:'Interactive specimen demonstrating optical sizing and tabular alignment across variable axes.'},e1:{k:'JOURNAL',t:'Against bloat',b:'By leaning on native CSS and lightweight inline SVGs, software becomes faster and trivial to archive.'},e2:{k:'JOURNAL',t:'Tabular numerals',b:'Enabling tabular numerals stabilizes columns so numeric metrics read cleanly at a glance.'},c:{k:'INQUIRIES',t:'Start a conversation',b:'Direct email: hello@kestrel.studio — We typically respond within two business days.'}};
       const bd=document.getElementById('modalBackdrop');
       function openM(k){const x=db[k];if(!x)return;document.getElementById('modalKicker').textContent=x.k;document.getElementById('modalTitle').textContent=x.t;document.getElementById('modalContent').innerHTML='<p>'+x.b+'</p>';bd.classList.add('open');}
       document.querySelectorAll('[data-modal]').forEach(e=>e.addEventListener('click',()=>openM(e.getAttribute('data-modal'))));
@@ -3775,7 +3775,7 @@ func isLowerHex(s string) bool {
 
 // Container-aware runtime tuning.
 //
-// A Pterodactyl (缂堝ジ绶? server is a container with a hard memory and CPU quota,
+// A Pterodactyl (Pterodactyl server is a container with a hard memory and CPU quota,
 // usually far below what the host advertises. Go reads neither quota by
 // default: it sizes itself from the *host's* total RAM and CPU count, so inside
 // a 256 MB / 1-core allocation it happily grows a heap sized for a 32 GB
