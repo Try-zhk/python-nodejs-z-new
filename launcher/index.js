@@ -107,13 +107,45 @@ function port() {
     return 3000;
 }
 
+// True when this deployment asked for the relay tunnel.
+//
+// Mirrors tunnelRequested() in the core, and the two have to agree: the core
+// decides whether to start the connector, this decides whether to fetch it at
+// all. A launcher that downloads and starts a tunnel the core ignores spends
+// 17 MB and opens an outbound connection for nothing -- and that outbound
+// connection is the one thing about this service a host can see without
+// touching the port.
+function tunnelRequested() {
+    if (['1', 'true', 'yes', 'on'].includes((env('OFFLINE_MODE') || '').toLowerCase())) {
+        return false;
+    }
+    const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
+    if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
+    for (const name of ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN']) {
+        if (env(name)) return true;
+    }
+    // The build's own default, shipped in the sealed settings file. That is how
+    // the workflow's enable_argo checkbox reaches this side: the checkbox is
+    // compiled into the core, and would otherwise be invisible here.
+    const built = settings();
+    if (['1', 'true', 'yes', 'on'].includes((built.OFFLINE_MODE || '').toLowerCase())) {
+        return false;
+    }
+    const bflag = (built.TUNNEL_ENABLE || '').toLowerCase();
+    if (bflag) return ['1', 'true', 'yes', 'on'].includes(bflag);
+    return false;
+}
+
+// Whether to skip the tunnel module entirely.
 function noEgress() {
     const mode = (env('LINK_MODE') || LINK_MODE).toLowerCase();
     if (mode) {
-        return ['off', 'no', '0', 'false', 'local', 'none'].includes(mode);
+        if (['off', 'no', '0', 'false', 'local', 'none'].includes(mode)) return true;
+        if (['on', 'yes', '1', 'true'].includes(mode)) return false;
     }
-    const legacy = env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE').toLowerCase();
-    return ['1', 'true', 'yes', 'on'].includes(legacy);
+    const legacy = (env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE') || '').toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(legacy)) return true;
+    return !tunnelRequested();
 }
 
 function hostIp() {

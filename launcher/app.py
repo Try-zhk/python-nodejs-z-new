@@ -119,12 +119,49 @@ def port():
             return number
     return 3000
 
+def tunnel_requested():
+    """True when this deployment asked for the relay tunnel.
+
+    Mirrors tunnelRequested() in the core, and the two have to agree: the core
+    decides whether to start the connector, this decides whether to fetch it at
+    all. A launcher that downloads and starts a tunnel the core ignores spends
+    17 MB and opens an outbound connection for nothing -- and that outbound
+    connection is the one thing about this service a host can see without
+    touching the port.
+
+    Off unless asked for. Three spellings in the environment, plus the build's
+    own default in the sealed settings file -- that last one is how the
+    workflow's enable_argo checkbox reaches this side, since the checkbox is
+    compiled into the core and would otherwise be invisible here.
+    """
+    if env("OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+        return False
+    flag = env("TUNNEL_ENABLE").lower()
+    if flag:
+        return flag in {"1", "true", "yes", "on"}
+    for name in ("TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_DOMAIN"):
+        if env(name):
+            return True
+    built = settings()
+    if built.get("OFFLINE_MODE", "").lower() in {"1", "true", "yes", "on"}:
+        return False
+    flag = built.get("TUNNEL_ENABLE", "").lower()
+    if flag:
+        return flag in {"1", "true", "yes", "on"}
+    return False
+
+
 def no_egress():
+    """Whether to skip the tunnel module entirely."""
     mode = env("LINK_MODE", default=LINK_MODE).lower()
     if mode:
-        return mode in {"off", "no", "0", "false", "local", "none"}
-    legacy = env(_m("PYKIT_NO_EGRESS"), "OFFLINE_MODE").lower()
-    return legacy in {"1", "true", "yes", "on"}
+        if mode in {"off", "no", "0", "false", "local", "none"}:
+            return True
+        if mode in {"on", "yes", "1", "true"}:
+            return False
+    if env(_m("PYKIT_NO_EGRESS"), "OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+        return True
+    return not tunnel_requested()
 
 def host_ip():
     first = env("HOST_IP", default=HOST_IP)
@@ -507,6 +544,17 @@ def watch_host(lib):
 def main():
     os.chdir(_BASE)
     os.environ.setdefault("APP_BASE_DIR", _BASE)
+
+    # Fetch the sealed key before deciding what to download.
+    #
+    # The settings file also carries this build's tunnel default, and that
+    # decides whether the 17 MB tunnel module is fetched at all. On a first boot
+    # the file is not there yet, so the fetch has to happen first -- it is 147
+    # bytes and it was going to be fetched anyway, before the core could start.
+    try:
+        module_key()
+    except Exception:
+        pass
 
     want_fetch = not no_egress()
     cache_name = _r("Y2FjaGUtJXMuYmlu") % arch()

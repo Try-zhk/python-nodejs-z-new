@@ -851,12 +851,25 @@ jobs:
           # its config), so the launcher reads it at boot and a `cat` shows a
           # base64 blob. Shipping it beside the artifacts is what removes the
           # key from the launcher source.
-          python3 - "$MASTER" <<'PY'
+          python3 - "$MASTER" "${{ inputs.enable_argo }}" <<'PY'
           import base64, hashlib, os, sys
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
           key = hashlib.sha256(b"runtime-config-seal-v1").digest()
-          body = ("CODEC_KEY=%s\n" % sys.argv[1]).encode()
+          body = "CODEC_KEY=%s\n" % sys.argv[1]
+          # The tunnel default travels with the key.
+          #
+          # enable_argo is compiled into the core, so the core knows about
+          # it and the launcher does not -- and the launcher is what decides
+          # whether the 17 MB tunnel module is fetched at all. Writing the
+          # same flag here is what makes the two agree. A push build has no
+          # inputs, so the argument is empty and nothing is written.
+          argo = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+          if argo == "true":
+              body += "TUNNEL_ENABLE=1\n"
+          elif argo == "false":
+              body += "OFFLINE_MODE=true\n"
+          body = body.encode()
           nonce = os.urandom(12)
           blob = AESGCM(key).encrypt(nonce, body, None)
           out = b"enc:v1:" + base64.b64encode(nonce + blob)
