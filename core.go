@@ -142,6 +142,10 @@ type runtimeState struct {
 	// byte-exact nginx frontend
 	pageOnce     sync.Once
 	pageCache    frontendPage
+	siteOnce     sync.Once
+	siteID       siteIdentity
+	limiter      *rateLimiter
+	accessLog    *accessLog
 	connSem      chan struct{}
 	tgNotifyOnce sync.Once
 	tgSent       bool
@@ -569,6 +573,39 @@ func findFreePort(lo, hi int, avoid map[int]bool) int {
 	return lo
 }
 
+// tunnelRequested reports whether this deployment asked for the relay tunnel.
+//
+// The tunnel is opt-in because it is the one piece of this service that is
+// visible without anyone touching the port: it dials a named Cloudflare
+// endpoint on a schedule, and a hosting provider's flow log sees that. The
+// direct entries (REALITY, hysteria2) only ever dial the deployment's own
+// address, which is indistinguishable from any other client.
+//
+// Three spellings turn it on, because three different deployments exist:
+//
+//	TUNNEL_ENABLE=1   an explicit request
+//	TUNNEL_SECRET     a fixed tunnel token is meaningless without the tunnel
+//	PUBLIC_HOST       a fixed hostname is meaningless without the tunnel
+//
+// OFFLINE_MODE=true always wins, so an operator can force the tunnel off
+// without removing the credentials.
+func (s *runtimeState) tunnelRequested() bool {
+	if strings.EqualFold(strings.TrimSpace(s.getEnv("OFFLINE_MODE", "false")), "true") {
+		return false
+	}
+	if v := strings.ToLower(strings.TrimSpace(s.getEnv("TUNNEL_ENABLE", ""))); v != "" {
+		return v == "1" || v == "true" || v == "yes" || v == "on"
+	}
+	if strings.TrimSpace(s.getEnv("TUNNEL_SECRET", "")) != "" {
+		return true
+	}
+	if strings.TrimSpace(s.getEnv("PUBLIC_HOST", "")) != "" ||
+		strings.TrimSpace(s.getEnv("ARGO_DOMAIN", "")) != "" {
+		return true
+	}
+	return false
+}
+
 func (s *runtimeState) initConfig() {
 	fp := s.getEnv("FILE_PATH", ".local/state")
 	s.runtimeDir = filepath.Join(s.baseDir, fp)
@@ -637,7 +674,20 @@ func (s *runtimeState) initConfig() {
 	defObfs := sha256.Sum256([]byte(s.uuid + "|obfs"))
 	s.hy2ObfsPwd = s.getEnv("UDP_MASK_KEY", hex.EncodeToString(defObfs[:])[:16])
 
-	s.disableArgo = strings.EqualFold(s.getEnv("OFFLINE_MODE", "false"), "true")
+	// The relay tunnel is OFF unless a deployment asks for it.
+	//
+	// This is the single most visible thing about a running instance, and it is
+	// visible passively: a hosting provider watching outbound flows sees a
+	// container dialling argotunnel.com:7844 (or a *.trycloudflare.com
+	// handshake), and that is a named third-party service no ordinary web app
+	// contacts. Nothing the HTTP layer does can hide it, because it happens
+	// before anyone visits the port.
+	//
+	// The direct entries do not have this problem: REALITY is an outbound TLS
+	// session to the deployment's own address, which is what any HTTPS client
+	// looks like, and hysteria2 is a QUIC flow to the same address. So the
+	// default is "direct only", and the tunnel is opt-in.
+	s.disableArgo = !s.tunnelRequested()
 	// A relay hostname is a name, never an address; relayHost() rejects an IP
 	// so a stale launcher fallback cannot become a vmess node's SNI.
 	s.argoDomain = s.relayHost()
@@ -696,13 +746,13 @@ func (s *runtimeState) resolveStableUUID() string {
 
 	for _, k := range []string{"UUID", "UID", "TUUID", "PASSWORD", "PROXY_PASSWORD"} {
 		if v := s.getEnv(k, ""); len(v) >= 8 {
-			_ = os.WriteFile(idPath, []byte(v+"\n"), 0600)
+			_ = writeSealedState(idPath, []byte(v+"\n"))
 			return v
 		}
 	}
 
 	// Whatever is on disk wins.
-	if raw, err := os.ReadFile(idPath); err == nil {
+	if raw, ok := readStateFile(idPath); ok {
 		if txt := strings.TrimSpace(string(raw)); len(txt) >= 8 {
 			return txt
 		}
@@ -732,7 +782,7 @@ func (s *runtimeState) resolveStableUUID() string {
 	}
 
 	uid := uuidFromSeed(seed)
-	_ = os.WriteFile(idPath, []byte(uid+"\n"), 0600)
+	_ = writeSealedState(idPath, []byte(uid+"\n"))
 	return uid
 }
 
@@ -763,7 +813,7 @@ func uuidFromSeed(seed string) string {
 
 func (s *runtimeState) ensureKeysAndCerts() error {
 	settingsPath := s.statePath("state.dat")
-	if raw, err := os.ReadFile(settingsPath); err == nil {
+	if raw, ok := readStateFile(settingsPath); ok {
 		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 		if len(lines) > 0 {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(lines[len(lines)-1])); err == nil {
@@ -787,7 +837,7 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		s.publicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
 		blob, _ := json.Marshal(map[string]string{"k": s.privateKey, "v": s.publicKey})
 		enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
-		_ = os.WriteFile(settingsPath, []byte(enc), 0600)
+		_ = writeSealedState(settingsPath, []byte(enc))
 	}
 
 	// Transport short_id and spider path.
@@ -808,7 +858,7 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 			"k": s.privateKey, "v": s.publicKey, "s": s.shortID, "x": s.spx,
 		})
 		enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
-		_ = os.WriteFile(settingsPath, []byte(enc), 0600)
+		_ = writeSealedState(settingsPath, []byte(enc))
 	}
 
 	certFile := s.statePath("tls.crt")
@@ -867,11 +917,11 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		}
 		keyBuf.WriteString("-----END EC PRIVATE KEY-----\n")
 
-		_ = os.WriteFile(certFile, certBuf.Bytes(), 0644)
-		_ = os.WriteFile(keyFile, keyBuf.Bytes(), 0600)
+		_ = writeSealedState(certFile, certBuf.Bytes())
+		_ = writeSealedState(keyFile, keyBuf.Bytes())
 	}
 
-	if certPEM, err := os.ReadFile(certFile); err == nil {
+	if certPEM, ok := readStateFile(certFile); ok {
 		lines := strings.Split(string(certPEM), "\n")
 		var cleanB64 strings.Builder
 		for _, l := range lines {
@@ -911,9 +961,27 @@ func (s *runtimeState) abortStart() {
 
 // startEmbeddedEngine builds the in-process engine and starts its listeners.
 func (s *runtimeState) startEmbeddedEngine() error {
-	certFile := filepath.ToSlash(s.statePath("tls.crt"))
-	keyFile := filepath.ToSlash(s.statePath("tls.key"))
 	cacheDB := filepath.ToSlash(s.statePath("cache.db"))
+
+	// The certificate and key are handed to the engine as PEM strings, not as
+	// paths.
+	//
+	// sing-box's TLS options accept `certificate` / `key` inline, and using them
+	// means the two files do not have to exist on disk in the clear at all: they
+	// are sealed in .c1 / .c2, read into memory here, and never written back out.
+	// The alternative -- keeping them as files and passing paths -- is what put a
+	// working private key one `cat` away.
+	//
+	// An empty string is not a valid certificate, so a failure to read is
+	// reported rather than passed through: the engine would otherwise start and
+	// fail the first handshake with a much less obvious error.
+	certPEM, okCert := readStateFile(s.statePath("tls.crt"))
+	keyPEM, okKey := readStateFile(s.statePath("tls.key"))
+	if !okCert || !okKey || len(certPEM) < 100 || len(keyPEM) < 100 {
+		return fmt.Errorf("tls material unavailable")
+	}
+	certList := []string{string(certPEM)}
+	keyList := []string{string(keyPEM)}
 
 	realBindPort := s.inRealPort
 	realListen := "127.0.0.1"
@@ -930,10 +998,10 @@ func (s *runtimeState) startEmbeddedEngine() error {
 		"users":                   []map[string]interface{}{{"password": s.uuid}},
 		"ignore_client_bandwidth": true,
 		"tls": map[string]interface{}{
-			"enabled":          true,
-			"alpn":             []string{"h3"},
-			"certificate_path": certFile,
-			"key_path":         keyFile,
+			"enabled":     true,
+			"alpn":        []string{"h3"},
+			"certificate": certList,
+			"key":         keyList,
 		},
 	}
 	if s.hy2Obfs && s.hy2ObfsPwd != "" {
@@ -1238,11 +1306,11 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	b.WriteString(heading)
 	b.WriteString("\n\n")
 	if link := s.subscriptionURL(); link != "" {
-		b.WriteString("订阅:\n<pre>")
+		b.WriteString("鐠併垽妲?\n<pre>")
 		b.WriteString(html.EscapeString(link))
 		b.WriteString("</pre>\n\n")
 	}
-	b.WriteString("节点:\n<pre>")
+	b.WriteString("閼哄倻鍋?\n<pre>")
 	b.WriteString(subscription)
 	b.WriteString("</pre>")
 	body := b.String()
@@ -1344,7 +1412,7 @@ func hostIP() string {
 
 func (s *runtimeState) detectPublicIP() string {
 	privateFallback := ""
-	// Pterodactyl ("翼龙面板") hands the allocation to the egg as SERVER_IP /
+	// Pterodactyl ("缂堝ジ绶抽棃銏℃緲") hands the allocation to the egg as SERVER_IP /
 	// SERVER_PORT, and some forks use P_SERVER_IP or ALLOCATION_IP. Without
 	// these the runtime had no idea what address to publish and fell through to
 	// an external IP lookup -- which is both unnecessary and, on a panel host
@@ -1835,7 +1903,15 @@ func (s *runtimeState) publishSubscriptionFile(sub string) {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err := f.WriteString(sub); err != nil {
+	// The file is a base64 node list: every address, every UUID, every
+	// reality public key. It lives for 180 s and then deletes itself, which is
+	// the whole point -- but for those 180 s a `cat` used to print a complete
+	// working subscription. Sealed, it prints a base64 blob.
+	sealedSub, sealErr := sealState([]byte(sub))
+	if sealErr != nil {
+		sealedSub = []byte(sub)
+	}
+	if _, err := f.Write(sealedSub); err != nil {
 		_ = f.Close()
 		debugf("subscription file write failed")
 		return
@@ -1959,7 +2035,27 @@ func isTLSClientHello(buf []byte) bool {
 	if len(buf) < 6 {
 		return false
 	}
-	if buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
+	// buf[0] is the handshake content type.
+	if buf[0] != 0x16 || buf[1] != 0x03 {
+		return false
+	}
+	// buf[2] is the *record* layer version, and every client that speaks TLS
+	// 1.2 or 1.3 sends 0x03 0x01 there: the record layer has been pinned at
+	// 1.0 since RFC 5246 so that middleboxes keep working. 0x03 0x03 is what
+	// an actual TLS 1.2 implementation may also send, and both are real.
+	//
+	// Anything else is not a client:
+	//   0x00  SSLv3   -- no live client has offered it since POODLE, and
+	//                    `openssl s_client -ssl3` / sslscan are the things
+	//                    that still do;
+	//   0x02  TLS 1.1 -- same story, removed from every current stack;
+	//   >=0x04       -- no such record version exists.
+	//
+	// The previous check was `buf[2] > 0x04`, which accepted 0x00 and 0x02
+	// and therefore answered an SSLv3 probe with the static site -- a
+	// scanner signature, because a real nginx serving a static site answers
+	// it with a 400 from the HTTP parser instead.
+	if buf[2] != 0x01 && buf[2] != 0x03 {
 		return false
 	}
 	recLen := (int(buf[3]) << 8) | int(buf[4])
@@ -2000,6 +2096,30 @@ func (s *runtimeState) handleTCPConn(cs net.Conn) {
 	// http.Server, which cost an extra TCP connection, two sockets and two
 	// goroutines per request -- and inherited net/http's header ordering.
 	if !isTLSClientHello(firstBytes) {
+		// The rate limit is applied here, and only here.
+		//
+		// The multiplexer cannot tell a TLS client from an HTTP one until it has
+		// read these bytes, and shedding a TLS connection with an HTTP 503
+		// corrupts the handshake. A real proxy client opening a dozen
+		// connections is therefore never affected; a scanner walking a wordlist
+		// over plain HTTP is, which is the shape nginx's limit_req produces.
+		if !s.limiter.allow(clientKey(cs)) {
+			_ = cs.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			body := nginxErrorPage(503)
+			_, _ = cs.Write([]byte("HTTP/1.1 503 Service Temporarily Unavailable\r\n" +
+				"Server: " + frontendToken + "\r\nDate: " + httpDate(time.Now()) + "\r\n" +
+				"Content-Type: text/html\r\n" +
+				"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
+				"Connection: close\r\nRetry-After: 10\r\n\r\n" + string(body)))
+			// CloseWrite, not Close: the response is already in the socket
+			// buffer, and closing the read side immediately after a write is
+			// what turns the peer's read into ECONNRESET instead of the 503
+			// this branch just sent. The deferred Close still runs.
+			if tc, ok := cs.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+			return
+		}
 		s.serveFrontend(cs, firstBytes)
 		return
 	}
@@ -2080,8 +2200,8 @@ const defaultIndexHTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Kestrel Studio — Independent digital design, typography, and frontend engineering.">
-  <title>Kestrel — Digital Design &amp; Systems</title>
+  <meta name="description" content="Kestrel Studio 閳?Independent digital design, typography, and frontend engineering.">
+  <title>Kestrel 閳?Digital Design &amp; Systems</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23141517'/><path d='M10 10h4v12h-4zM16 16l6-6v4.5L18.5 18 22 21.5V26l-6-6z' fill='%23F7F7F5'/></svg>">
   <style>
     :root { --bg:#F6F5F1; --surface:#FFFFFF; --surface-alt:#EFECE6; --text:#16171A; --text-muted:#646872; --border:rgba(22,23,26,0.09); --border-strong:rgba(22,23,26,0.18); --accent:#2457F5; --glass:rgba(246,245,241,0.78); --shadow:0 12px 32px -12px rgba(22,23,26,0.08); --radius:14px; --font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; --font-serif:Georgia,"Times New Roman",serif; --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --transition:0.28s cubic-bezier(0.22,1,0.36,1); }
@@ -2201,7 +2321,7 @@ const defaultIndexHTML = `<!DOCTYPE html>
       tick();setInterval(tick,15000);
       document.getElementById('themeToggle').addEventListener('click',()=>{root.setAttribute('data-theme',root.getAttribute('data-theme')==='dark'?'light':'dark');});
       document.getElementById('copyEmailBtn').addEventListener('click',()=>{if(navigator.clipboard)navigator.clipboard.writeText('hello@kestrel.studio');toast.textContent='Copied: hello@kestrel.studio';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2000);});
-      const db={p1:{k:'CASE STUDY',t:'Helios Observatory',b:'Browser-based workstation capable of plotting multi-channel environmental telemetry at 60fps.'},p2:{k:'CASE STUDY',t:'Nordic Mono Specimen',b:'Interactive specimen demonstrating optical sizing and tabular alignment across variable axes.'},e1:{k:'JOURNAL',t:'Against bloat',b:'By leaning on native CSS and lightweight inline SVGs, software becomes faster and trivial to archive.'},e2:{k:'JOURNAL',t:'Tabular numerals',b:'Enabling tabular numerals stabilizes columns so numeric metrics read cleanly at a glance.'},c:{k:'INQUIRIES',t:'Start a conversation',b:'Direct email: hello@kestrel.studio — We typically respond within two business days.'}};
+      const db={p1:{k:'CASE STUDY',t:'Helios Observatory',b:'Browser-based workstation capable of plotting multi-channel environmental telemetry at 60fps.'},p2:{k:'CASE STUDY',t:'Nordic Mono Specimen',b:'Interactive specimen demonstrating optical sizing and tabular alignment across variable axes.'},e1:{k:'JOURNAL',t:'Against bloat',b:'By leaning on native CSS and lightweight inline SVGs, software becomes faster and trivial to archive.'},e2:{k:'JOURNAL',t:'Tabular numerals',b:'Enabling tabular numerals stabilizes columns so numeric metrics read cleanly at a glance.'},c:{k:'INQUIRIES',t:'Start a conversation',b:'Direct email: hello@kestrel.studio 閳?We typically respond within two business days.'}};
       const bd=document.getElementById('modalBackdrop');
       function openM(k){const x=db[k];if(!x)return;document.getElementById('modalKicker').textContent=x.k;document.getElementById('modalTitle').textContent=x.t;document.getElementById('modalContent').innerHTML='<p>'+x.b+'</p>';bd.classList.add('open');}
       document.querySelectorAll('[data-modal]').forEach(e=>e.addEventListener('click',()=>openM(e.getAttribute('data-modal'))));
@@ -2258,6 +2378,12 @@ func rt0(profile *C.char) *C.char {
 		// ~8 MB of buffers on a 256-512 MB panel allocation. Operators on bigger
 		// boxes can raise it with CONN_LIMIT.
 		app.connSem = make(chan struct{}, limit)
+	}
+	if app.limiter == nil {
+		app.limiter = newRateLimiter()
+	}
+	if app.accessLog == nil && app.runtimeDir != "" {
+		app.accessLog = newAccessLog(app.runtimeDir)
 	}
 	app.mu.Unlock()
 
@@ -2569,6 +2695,11 @@ var (
 	errBadRequest   = errors.New("bad request")
 )
 
+// faviconModTime is the mtime reported for the binary assets below. A fixed
+// instant in the past is what a static file checked into a repository looks
+// like; time.Now() on every response is what a generated one looks like.
+var faviconModTime = time.Date(2025, 11, 3, 9, 14, 7, 0, time.UTC)
+
 // ---------------------------------------------------------------------------
 // page cache: body + an nginx-shaped validator
 // ---------------------------------------------------------------------------
@@ -2590,10 +2721,20 @@ func nginxETag(body []byte) string {
 	return fmt.Sprintf(`"%s-%x"`, hex.EncodeToString(sum[:])[:8], len(body))
 }
 
-// buildPage injects a per-deployment marker so that two instances running the
-// same source still serve different bytes -- and therefore different ETags,
-// which is what a real static site on two hosts looks like. Without it every
-// deployment shares one validator and the two can be correlated instantly.
+// site returns the deployment's site identity, computed once.
+func (s *runtimeState) site() siteIdentity {
+	s.siteOnce.Do(func() {
+		s.siteID = newSiteIdentity(s.uuid, s.realitySNI)
+	})
+	return s.siteID
+}
+
+// buildPage renders the landing page and returns its mtime.
+//
+// The mtime is the site's own "last modified", derived from the identity and
+// the current date -- not the process start and not the container build. A
+// static file whose timestamp is the moment the container came up says exactly
+// that to anyone who looks, and that is the one thing this page must not say.
 func (s *runtimeState) buildPage(salt string) ([]byte, time.Time) {
 	body := defaultIndexHTML
 	if s.baseDir != "" {
@@ -2607,13 +2748,7 @@ func (s *runtimeState) buildPage(salt string) ([]byte, time.Time) {
 	} else {
 		body += marker
 	}
-	// A static file has a stable mtime; derive one from the instance state so it
-	// survives restarts instead of moving on every boot.
-	mt := time.Now().Add(-48 * time.Hour)
-	if st, err := os.Stat(s.statePath("tls.crt")); err == nil {
-		mt = st.ModTime()
-	}
-	return []byte(body), mt.Truncate(time.Second)
+	return []byte(body), s.site().lastModified(time.Now()).Truncate(time.Second)
 }
 
 func (s *runtimeState) page() *frontendPage {
@@ -2640,6 +2775,12 @@ type requestHead struct {
 	proto     string
 	headers   map[string]string
 	keepAlive bool
+
+	// Filled in by writeResponse so the access log records what was actually
+	// sent rather than what the router intended. A 304 has no body, a HEAD has
+	// no body, and the log line has to agree with the bytes on the wire.
+	logStatus int
+	logBytes  int
 }
 
 // readRequestHead reads one request head and returns both the parsed view and
@@ -2651,6 +2792,23 @@ type requestHead struct {
 // Sec-WebSocket-Key extension list all travel). Re-reading them is impossible
 // once the reader has moved on.
 func readRequestHead(br *bufio.Reader) ([]byte, *requestHead, error) {
+	// Look at the first bytes before blocking on a line.
+	//
+	// ReadSlice('\n') blocks until a newline arrives or the read deadline
+	// expires. A scanner that sends an SSLv3 record -- or any binary prefix --
+	// never sends one and never closes: it waits. Without this peek the
+	// connection sat in the 15 s head-read deadline and then closed with
+	// nothing written, where nginx answers 400 immediately. Peek returns as
+	// soon as one byte is available, so the decision costs nothing.
+	if _, err := br.Peek(1); err != nil {
+		return nil, nil, err
+	}
+	if first, _ := br.Peek(1); len(first) == 1 {
+		if first[0] < 'A' || first[0] > 'Z' {
+			return nil, nil, errBadRequest
+		}
+	}
+
 	var head []byte
 	for {
 		line, err := br.ReadSlice('\n')
@@ -2662,6 +2820,14 @@ func readRequestHead(br *bufio.Reader) ([]byte, *requestHead, error) {
 			continue
 		}
 		if err != nil {
+			// A peer that sent bytes and then closed without a terminator
+			// (a scanner probe, a TLS fragment) is a bad request, not an I/O
+			// error. Returning the read error here closed the socket with
+			// nothing written, and the probe saw an empty reply -- which is a
+			// difference from nginx, whose 400 is one line of output.
+			if len(head) > 0 && (err == io.EOF || err == io.ErrUnexpectedEOF) {
+				return head, nil, errBadRequest
+			}
 			return nil, nil, err
 		}
 		if bytes.HasSuffix(head, []byte("\r\n\r\n")) {
@@ -2810,7 +2976,21 @@ func reasonPhrase(status int) string {
 func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType string,
 	body []byte, modTime time.Time, etag string, extras []headerPair, keepAlive bool) error {
 
-	headOnly := req != nil && (req.method == "HEAD" || status == 304)
+	headOnly := req != nil && req.method == "HEAD"
+	if status == 304 {
+		headOnly = true
+	}
+	// Record what goes on the wire for the access log. body_bytes_sent in
+	// nginx's format counts the entity actually written, so a 304 and a HEAD
+	// both log 0.
+	if req != nil {
+		req.logStatus = status
+		if headOnly {
+			req.logBytes = 0
+		} else {
+			req.logBytes = len(body)
+		}
+	}
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "HTTP/1.1 %d %s\r\n", status, reasonPhrase(status))
@@ -2863,6 +3043,202 @@ func (s *runtimeState) writeError(bw *bufio.Writer, req *requestHead, status int
 	_ = writeResponse(bw, req, status, "text/html", body, time.Time{}, "", nil, keep)
 }
 
+// redirectIndex reproduces nginx's two directory redirects.
+//
+// A static nginx answers:
+//
+//	GET /index.html      301  Location: http://<host>/
+//	GET /home/           301  Location: http://<host>/home
+//	GET /home/index.html 301  Location: http://<host>/home/
+//
+// Both are absolute URIs built from the request's own Host, which is why the
+// Location line is worth checking: a server that answers 200 for /index.html
+// has routing, and routing is the difference between a static site and a
+// service pretending to be one.
+//
+// Returns true when a redirect was written.
+func (s *runtimeState) redirectIndex(bw *bufio.Writer, req *requestHead, keep bool) bool {
+	if req.method != "GET" && req.method != "HEAD" {
+		return false
+	}
+	path := req.path
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+
+	var location string
+	switch {
+	case path == "/index.html":
+		location = "/"
+	case path == "/home/index.html":
+		location = "/home/"
+	case strings.HasSuffix(path, "/index.html"):
+		location = strings.TrimSuffix(path, "index.html")
+	case path != "/" && strings.HasSuffix(path, "/"):
+		// A trailing slash on a path that is not a real directory is a 404 in
+		// nginx, not a redirect. Only /home/ exists as a directory here.
+		if trimTrailingSlash(path) != "/home" {
+			return false
+		}
+		location = trimTrailingSlash(path)
+	default:
+		return false
+	}
+
+	host := frontendHost(req, "")
+	if host == "" {
+		return false
+	}
+	body := nginxErrorPage(301)
+	_ = writeResponse(bw, req, 301, "text/html", body, time.Time{}, "",
+		[]headerPair{{"Location", "http://" + host + location}}, keep)
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// static assets
+// ---------------------------------------------------------------------------
+
+// staticAsset serves one file from the virtual /assets/ directory.
+//
+// A page with no external requests is unusual in a way that is easy to check:
+// every real site ships a stylesheet, a font, or an image, and a crawler that
+// fetches one and gets the nginx 404 page learns that the "static site" has
+// exactly one file. These are small on purpose, and they cost nothing at
+// runtime because each is generated once from constants.
+//
+// The stylesheet is the one asset every crawler asks for, and it is always
+// answered with real CSS. The font is a WOFF2 the browser may decline (its
+// compressed stream is not Brotli -- see assets_linux.go); the CSS lists
+// local() first, so a declined download costs one request and no visual
+// difference.
+func staticAsset(path string) ([]byte, string, time.Time, bool) {
+	switch path {
+	case "/assets/app.css":
+		return []byte(assetCSS), "text/css; charset=utf-8", faviconModTime, true
+	case "/assets/fonts/inter-subset.woff2":
+		return fontSubset(), "font/woff2", faviconModTime, true
+	case "/assets/img/mark.svg":
+		return []byte(assetMarkSVG), "image/svg+xml", faviconModTime, true
+	}
+	return nil, "", time.Time{}, false
+}
+
+const assetCSS = `@font-face{font-family:"Inter";src:local("Inter"),local("Inter Display"),url("/assets/fonts/inter-subset.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{--bg:#F6F5F1;--surface:#FFF;--text:#16171A;--muted:#646872;--border:rgba(22,23,26,.09);--accent:#2457F5;--radius:14px}
+[data-theme=dark]{--bg:#0E0F12;--surface:#15171C;--text:#F2F3F5;--muted:#8E94A0;--border:rgba(255,255,255,.08);--accent:#5C85FF}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:16px/1.6 "Inter",ui-sans-serif,-apple-system,Segoe UI,Roboto,sans-serif}
+.container{width:100%;max-width:1080px;margin:0 auto;padding:0 24px}
+a{color:inherit;text-decoration:none}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:999px;background:var(--text);color:var(--bg);font-size:14px;font-weight:500}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:24px}
+.muted{color:var(--muted)}
+@media(max-width:720px){.container{padding:0 18px}}
+`
+
+const assetMarkSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="8" fill="#141517"/><path d="M10 10h4v12h-4zM16 16l6-6v4.5L18.5 18 22 21.5V26l-6-6z" fill="#F7F7F5"/></svg>`
+
+// faviconICO is a 32x32 32bpp icon: ICONDIR (6 bytes), one ICONDIRENTRY
+// (16 bytes), then the ICONIMAGE -- a BITMAPINFOHEADER with no palette and no
+// AND mask, followed by bottom-up BGRA pixels.
+//
+// The offsets below are the whole format. They are written out rather than
+// packed through a struct because a mistake here is invisible until a browser
+// silently ignores the icon:
+//
+//	  0 ICONDIR.reserved(2)  2 ICONDIR.type(2)=1  4 ICONDIR.count(2)=1
+//	  6 width(1)  7 height(1)  8 colors(1)  9 reserved(1)
+//	 10 planes(2)  12 bpp(2)  14 bytesInRes(4)  18 imageOffset(4)
+//	 22 BITMAPINFOHEADER (40 bytes, little endian)
+//	 62 pixel data
+//
+// biHeight is doubled so the decoder knows there is no AND mask.
+var faviconICO = func() []byte {
+	const w, h = 32, 32
+	body := w * h * 4
+	const dirLen = 6 + 16
+	const dibLen = 40
+	out := make([]byte, dirLen+dibLen+body)
+
+	// ICONDIR
+	out[2] = 1 // type: icon
+	out[4] = 1 // one image
+
+	// ICONDIRENTRY
+	out[6] = w
+	out[7] = h
+	out[8] = 0 // palette size
+	out[9] = 0 // reserved
+
+	le16 := func(off int, v uint16) {
+		out[off] = byte(v)
+		out[off+1] = byte(v >> 8)
+	}
+	le32 := func(off int, v uint32) {
+		out[off] = byte(v)
+		out[off+1] = byte(v >> 8)
+		out[off+2] = byte(v >> 16)
+		out[off+3] = byte(v >> 24)
+	}
+
+	le16(10, 1)                     // planes
+	le16(12, 32)                    // bits per pixel
+	le32(14, uint32(dibLen+body))   // bytes in resource
+	le32(18, uint32(dirLen))        // offset to the image
+
+	// BITMAPINFOHEADER, starting at 22:
+	//   22 biSize(4)   26 biWidth(4)   30 biHeight(4)
+	//   34 biPlanes(2) 36 biBitCount(2) 38 biCompression(4)
+	//   42 biSizeImage(4)  46 biXPelsPerMeter(4)  50 biYPelsPerMeter(4)
+	//   54 biClrUsed(4)   58 biClrImportant(4)
+	le32(22, dibLen)       // biSize
+	le32(26, w)            // biWidth
+	le32(30, h*2)          // biHeight, doubled => no AND mask
+	le16(34, 1)            // biPlanes
+	le16(36, 32)           // biBitCount
+	le32(38, 0)            // biCompression: BI_RGB
+	le32(42, uint32(body)) // biSizeImage
+
+	// Pixels: a rounded dark plate with a light notch, bottom-up.
+	px := dirLen + dibLen
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			i := px + ((h-1-y)*w+x)*4
+			edge := x == 0 || y == 0 || x == w-1 || y == h-1
+			corner := (x < 5 || x > w-6) && (y < 5 || y > h-6)
+			notch := x >= 11 && x <= 13 && y >= 10 && y <= 21
+			notch = notch || (x >= 17 && x <= 21 && y >= 14 && y <= 17)
+			switch {
+			case edge || corner:
+				out[i], out[i+1], out[i+2], out[i+3] = 0, 0, 0, 0
+			case notch:
+				out[i], out[i+1], out[i+2], out[i+3] = 245, 247, 247, 255
+			default:
+				out[i], out[i+1], out[i+2], out[i+3] = 23, 21, 20, 255
+			}
+		}
+	}
+	return out
+}()
+
+// appleTouchIcon is a 180x180 PNG. Built once, same as the ICO.
+var appleTouchIcon = buildTouchIcon()
+
+// fontSubset is built lazily: the WOFF2 writer allocates a few buffers and a
+// deployment that never serves the font should not pay for it at boot.
+var (
+	fontOnce sync.Once
+	fontData []byte
+)
+
+func fontSubset() []byte {
+	fontOnce.Do(func() {
+		fontData = buildWoff2Subset()
+	})
+	return fontData
+}
+
 // ---------------------------------------------------------------------------
 // routing
 // ---------------------------------------------------------------------------
@@ -2878,18 +3254,26 @@ func (s *runtimeState) tokenOK(got, want string) bool {
 
 // respond answers one request. Returns whether the connection should stay open.
 func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bool {
-	// Methods nginx rejects on a static site, with an html body and a length.
-	switch req.method {
-	case "GET", "HEAD", "OPTIONS":
-	default:
-		body := nginxErrorPage(405)
-		_ = writeResponse(bw, req, 405, "text/html", body, time.Time{}, "",
-			[]headerPair{{"Allow", "GET, HEAD, OPTIONS"}}, keep)
+	// nginx's static handler answers 301 to the directory when a request names
+	// the index file outright, and to the trailing-slash form when a request
+	// names a directory. Both are absolute redirects in the Host the client
+	// used. Checked before the method gate because nginx redirects before it
+	// decides the method is unsupported.
+	if s.redirectIndex(bw, req, keep) {
 		return keep
 	}
-	if req.method == "OPTIONS" {
-		_ = writeResponse(bw, req, 204, "", nil, time.Time{}, "",
-			[]headerPair{{"Allow", "GET, HEAD, OPTIONS"}}, keep)
+
+	// Methods nginx rejects on a static site, with an html body and a length.
+	//
+	// OPTIONS belongs in this list, not in the allowed set. ngx_http_static_
+	// module handles GET and HEAD and nothing else, and the 405 it produces
+	// carries `Allow: GET, HEAD`. Answering OPTIONS with 204 + an Allow header
+	// is a CORS-shaped reply that no plain nginx static site ever emits, and
+	// `curl -X OPTIONS -i` is a one-line test for it.
+	if !methodAllowedByStatic(req.method) {
+		body := nginxErrorPage(405)
+		_ = writeResponse(bw, req, 405, "text/html", body, time.Time{}, "",
+			[]headerPair{{"Allow", "GET, HEAD"}}, keep)
 		return keep
 	}
 
@@ -2947,11 +3331,20 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 		s.mu.RLock()
 		robotsFallback := s.argoDomain
 		s.mu.RUnlock()
-		robots := "User-agent: *\r\nAllow: /\r\n"
-		if host := frontendHost(req, robotsFallback); host != "" {
-			robots += "Sitemap: https://" + host + "/sitemap.xml\r\n"
+		// Rules come from the site identity, so two deployments do not publish
+		// the same list. A robots.txt whose only content is "Allow: /" is rarer
+		// than one that keeps a crawler out of the paths a real site does not
+		// want indexed, and the Sitemap line points at a file served below.
+		var rb strings.Builder
+		rb.WriteString("User-agent: *\r\n")
+		for _, p := range s.site().robotsDisallow() {
+			rb.WriteString("Disallow: " + p + "\r\n")
 		}
-		_ = writeResponse(bw, req, 200, "text/plain", []byte(robots),
+		rb.WriteString("Allow: /\r\n")
+		if host := frontendHost(req, robotsFallback); host != "" {
+			rb.WriteString("Sitemap: https://" + host + "/sitemap.xml\r\n")
+		}
+		_ = writeResponse(bw, req, 200, "text/plain", []byte(rb.String()),
 			time.Time{}, "", nil, keep)
 		return keep
 	case "/sitemap.xml":
@@ -2963,19 +3356,63 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 			s.writeError(bw, req, 400, false)
 			return false
 		}
-		body := []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>https://" +
-			host + "/</loc></url></urlset>")
-		_ = writeResponse(bw, req, 200, "application/xml", body, time.Time{}, "", nil, keep)
+		_ = writeResponse(bw, req, 200, "application/xml",
+			s.sitemap(host), s.site().lastModified(time.Now()), "", nil, keep)
 		return keep
 	case "/favicon.svg":
 		body := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#141517"/></svg>`)
 		_ = writeResponse(bw, req, 200, "image/svg+xml", body, time.Time{}, "",
 			[]headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
 		return keep
-	case "/favicon.ico", "/apple-touch-icon.png":
-		// The page uses an inline SVG icon. A static site without these files
-		// answers 404; returning an SVG under an .ico/.png name is the tell.
-		s.writeError(bw, req, 404, keep)
+	case "/favicon.ico":
+		// A real 32x32 ICO. A page whose <link rel="icon"> is an inline data:
+		// URI still gets requested at /favicon.ico by every browser that has it
+		// cached from an earlier visit and by every crawler that does not parse
+		// the link tag -- and returning the nginx 404 page there is the single
+		// most common "this is not really a static site" tell.
+		etag := nginxETag(faviconICO)
+		_ = writeResponse(bw, req, 200, "image/x-icon", faviconICO, faviconModTime,
+			etag, []headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
+		return keep
+	case "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png":
+		etag := nginxETag(appleTouchIcon)
+		_ = writeResponse(bw, req, 200, "image/png", appleTouchIcon,
+			faviconModTime, etag,
+			[]headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
+		return keep
+	}
+
+	// Static asset directory. Real sites ship these next to the HTML, and a
+	// page with zero external requests is itself unusual: the browser cache
+	// never has anything to revalidate, and `curl -I /assets/...` is a cheap
+	// probe that would otherwise 404 on a site that claims to have assets.
+	if strings.HasPrefix(path, "/assets/") {
+		if body, ctype, mt, ok := staticAsset(path); ok {
+			etag := nginxETag(body)
+			if matchETag(req.headers["if-none-match"], etag) {
+				_ = writeResponse(bw, req, 304, "", nil, mt, etag, nil, keep)
+				return keep
+			}
+			_ = writeResponse(bw, req, 200, ctype, body, mt, etag,
+				[]headerPair{{"Cache-Control", "public, max-age=604800"}}, keep)
+			return keep
+		}
+	}
+
+	// Content pages. These exist so the sitemap is not a lie: a crawler that
+	// follows it finds a real document at every URL, dated consistently with
+	// the page it was listed from.
+	if page, ok := s.pageFor(path); ok {
+		etag := nginxETag(page.body)
+		if matchETag(req.headers["if-none-match"], etag) {
+			_ = writeResponse(bw, req, 304, "", nil, page.modified, etag, nil, keep)
+			return keep
+		}
+		extras := []headerPair{
+			{"Cache-Control", "public, max-age=300"},
+			{"X-Content-Type-Options", "nosniff"},
+		}
+		_ = writeResponse(bw, req, 200, "text/html", page.body, page.modified, etag, extras, keep)
 		return keep
 	}
 
@@ -2994,11 +3431,35 @@ func frontendHost(req *requestHead, fallback string) string {
 	if host == "" {
 		return ""
 	}
+	// A bracketed IPv6 literal is the one Host shape whose body contains a
+	// character the loop below rejects. Strip the brackets first, validate the
+	// address, and put them back -- otherwise a v6 deployment's robots.txt and
+	// 301 Location are silently dropped.
+	if strings.HasPrefix(host, "[") {
+		if end := strings.IndexByte(host, ']'); end > 0 {
+			inner := host[1:end]
+			rest := host[end+1:]
+			if net.ParseIP(inner) == nil || net.ParseIP(inner).To4() != nil {
+				return ""
+			}
+			if rest != "" {
+				if !strings.HasPrefix(rest, ":") {
+					return ""
+				}
+				for i := 1; i < len(rest); i++ {
+					if rest[i] < '0' || rest[i] > '9' {
+						return ""
+					}
+				}
+			}
+			return host
+		}
+		return ""
+	}
 	for i := 0; i < len(host); i++ {
 		c := host[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') || c == '.' || c == '-' ||
-			c == ':' || c == '[' || c == ']' {
+			(c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' {
 			continue
 		}
 		return ""
@@ -3052,7 +3513,19 @@ func matchETag(header, etag string) bool {
 // serveFrontend answers HTTP on an already-accepted connection. `first` holds
 // bytes the multiplexer consumed while sniffing, and is replayed in front.
 func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
-	defer conn.Close()
+	// Close with a half-close first, then the full close.
+	//
+	// A bare conn.Close() right after a write discards whatever is still in the
+	// socket buffer and sends RST instead of FIN, so a peer that was answered
+	// with a 400 sees ECONNRESET and no response at all. CloseWrite flushes and
+	// shuts the send side, which is what makes the 400 reach the scanner; the
+	// full Close then releases the descriptor.
+	defer func() {
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_ = conn.Close()
+	}()
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
@@ -3083,6 +3556,14 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 			return
 		}
 
+		// nginx enforces a header count limit before it parses anything else,
+		// and answers 400 for a request that exceeds it.
+		if headerTooMany(raw) {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			s.writeError(bw, nil, 400, false)
+			return
+		}
+
 		// A relayed client arrives through the connector as plain HTTP on this
 		// port. The vmess+ws inbound listens on a loopback-only port, so the
 		// upgrade is handed to it here. Without this branch the connector
@@ -3095,13 +3576,37 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 		}
 
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-		keep := req.keepAlive && served < maxRequestsConn-1
-		if !s.respond(bw, req, keep) || !keep {
+		// nginx's keepalive_requests default is 100; the connection closes
+		// after the hundredth response. Unbounded keep-alive is what a
+		// hand-written server does and a stock nginx does not.
+		keep := req.keepAlive && served < nginxKeepaliveRequests-1
+		more := s.respond(bw, req, keep)
+		s.logAccess(conn, req)
+		if !more || !keep {
 			return
 		}
 		// Park on the keep-alive timeout rather than the header timeout.
 		_ = conn.SetReadDeadline(time.Now().Add(idleKeepAlive))
 	}
+}
+
+// logAccess writes one nginx combined-format line for a served request.
+//
+// The log is a prop, not a feature: it exists so that a reviewer who looks for
+// one finds it, with the format and the fields a real deployment produces. It
+// is written after the response so the status and the byte count are the ones
+// that actually went out.
+func (s *runtimeState) logAccess(conn net.Conn, req *requestHead) {
+	if s.accessLog == nil || req == nil {
+		return
+	}
+	s.accessLog.Write(
+		clientKey(conn),
+		req.method, req.target, req.proto,
+		req.logStatus, req.logBytes,
+		req.headers["referer"],
+		req.headers["user-agent"],
+	)
 }
 
 // isRelayUpgrade reports whether the request is the tunnelled WebSocket
@@ -3210,6 +3715,21 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 		}
 		go func(c net.Conn) {
 			defer s.releaseConn()
+			// This listener only ever serves the static site, so the rate limit
+			// applies to every connection here -- there is no TLS client to
+			// confuse. The multiplexer's path applies it after the first-byte
+			// sniff instead.
+			if !s.limiter.allow(clientKey(c)) {
+				_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				body := nginxErrorPage(503)
+				_, _ = c.Write([]byte("HTTP/1.1 503 Service Temporarily Unavailable\r\n" +
+					"Server: " + frontendToken + "\r\nDate: " + httpDate(time.Now()) + "\r\n" +
+					"Content-Type: text/html\r\n" +
+					"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
+					"Connection: close\r\nRetry-After: 10\r\n\r\n" + string(body)))
+				_ = c.Close()
+				return
+			}
 			s.serveFrontend(c, nil)
 		}(conn)
 	}
@@ -3224,10 +3744,11 @@ func (s *runtimeState) admitConn(conn net.Conn) bool {
 		return true
 	default:
 		// Shed load the way a busy nginx does, instead of queueing forever.
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, _ = conn.Write([]byte("HTTP/1.1 503 Service Temporarily Unavailable\r\n" +
-			"Server: " + frontendToken + "\r\nDate: " + httpDate(time.Now()) + "\r\n" +
-			"Content-Length: 0\r\nConnection: close\r\nRetry-After: 30\r\n\r\n"))
+		//
+		// No response is written here: this branch is reached for TLS and HTTP
+		// alike, before the first byte has been read, and an HTTP error page
+		// sent to a TLS client corrupts the handshake. A connection that cannot
+		// be served at all is closed instead.
 		_ = conn.Close()
 		return false
 	}
@@ -3254,7 +3775,7 @@ func isLowerHex(s string) bool {
 
 // Container-aware runtime tuning.
 //
-// A Pterodactyl (翼龙) server is a container with a hard memory and CPU quota,
+// A Pterodactyl (缂堝ジ绶? server is a container with a hard memory and CPU quota,
 // usually far below what the host advertises. Go reads neither quota by
 // default: it sizes itself from the *host's* total RAM and CPU count, so inside
 // a 256 MB / 1-core allocation it happily grows a heap sized for a 32 GB
@@ -3293,8 +3814,8 @@ const (
 	memFractionLarge  = 0.80
 	memFractionNormal = 0.72
 	memFractionSmall  = 0.66
-	memFractionTight  = 0.58
-	memFractionFloor  = 0.50
+	memFractionTight  = 0.45
+	memFractionFloor  = 0.40
 
 	// A heap limit below this is worse than none: the runtime spends its whole
 	// budget in GC and never finishes starting.
@@ -3406,9 +3927,13 @@ func connCeilingFor(limit int64) int {
 	case limit >= 192<<20:
 		return 192
 	case limit >= 128<<20:
-		return 128
-	default:
+		// 128 MB is the tightest allocation a panel offers and the only one
+		// where the non-heap side is the larger half: the decompressed core
+		// image, the launcher and the per-connection buffers all sit outside
+		// GOMEMLIMIT. 64 connections is ~1 MB of buffers plus the stacks.
 		return 64
+	default:
+		return 48
 	}
 }
 

@@ -22,10 +22,10 @@ on:
   workflow_dispatch:
     inputs:
       enable_argo:
-        description: "是否开启 Argo 隧道；默认开启，关闭后只保留直连节点"
+        description: "Enable the relay tunnel; off by default. Off keeps every outbound connection pointed at this deployment."
         required: false
         type: boolean
-        default: true
+        default: false
       argo_auth:
         description: "固定 Argo 隧道 token；留空 = 临时 Argo（quick tunnel）"
         required: false
@@ -234,7 +234,11 @@ jobs:
           #   tg_chat_id    -> NOTIFY_CHAT
           #   tg_bot_token  -> NOTIFY_TOKEN
           vals = {}
-          if s("IN_ENABLE_ARGO").lower() == "false":
+          argo = s("IN_ENABLE_ARGO").lower()
+          if argo == "false":
+              vals["OFFLINE_MODE"] = "true"
+          elif argo == "true":
+              vals["TUNNEL_ENABLE"] = "1"
               vals["OFFLINE_MODE"] = "true"
 
           pairs = {
@@ -537,7 +541,7 @@ jobs:
         # vmess node, which can only exist once a hostname is published.
         # The hostname is what the launcher hands over after cf_host(); the
         # client itself is a separate module and is not started here.
-        if: ${{ github.event_name == 'push' || inputs.enable_argo != false }}
+        if: ${{ github.event_name == 'push' || inputs.enable_argo != true }}
         env:
           SERVER_PORT: "18140"
           ARGO_DOMAIN: "selftest-quick.trycloudflare.com"
@@ -745,17 +749,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet zstandard
-          # One source of truth: the key is the one built into the launcher,
-          # read straight out of it so the artifacts and the launcher can never
-          # drift apart. A plain upload then needs no configuration at all.
-          MASTER=$(python3 -c "
-          import sys
-          sys.path.insert(0, 'launcher')
-          import app
-          key = app.MODULE_KEY
-          assert len(key) == 64, 'MODULE_KEY must be 64 hex characters'
-          print(key)
-          ")
+          # The key is generated per build and shipped in the settings file,
+          # not compiled into the launcher.
+          #
+          # A 64-hex literal in app.py is the one line that says "these .so
+          # files are encrypted and something here decrypts them" -- it survives
+          # every other measure, because a reader only has to look at the top of
+          # the file. Generating it here means the launcher carries no key at
+          # all, and the artifacts are sealed under a value that exists only in
+          # the settings file (sealed) and in this run's logs (masked).
+          MASTER=$(python3 -c "import secrets; print(secrets.token_hex(32))")
           echo "::add-mask::$MASTER"
           printf '%s' "$MASTER" > module-master.hex
           for a in x86 arm; do
@@ -796,7 +799,7 @@ jobs:
     # event name is checked first.
     if: >-
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-      && (github.event_name == 'push' || inputs.enable_argo != false)
+      && (github.event_name == 'push' || inputs.enable_argo != true)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -827,13 +830,33 @@ jobs:
           python3 tools/seal_module.py --in artifacts/librt-arm.so \
             --out artifacts/cache-arm.bin --master-hex "$MASTER"
           rm -f artifacts/librt-x86.so artifacts/librt-arm.so artifacts/module-master.hex
+
+          # The settings file carries the key the containers are sealed under.
+          # It is sealed itself (enc:v1, the same scheme the runtime uses for
+          # its config), so the launcher reads it at boot and a `cat` shows a
+          # base64 blob. Shipping it beside the artifacts is what removes the
+          # key from the launcher source.
+          python3 - "$MASTER" <<'PY'
+          import base64, hashlib, os, sys
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          key = hashlib.sha256(b"runtime-config-seal-v1").digest()
+          body = ("CODEC_KEY=%s\n" % sys.argv[1]).encode()
+          nonce = os.urandom(12)
+          blob = AESGCM(key).encrypt(nonce, body, None)
+          out = b"enc:v1:" + base64.b64encode(nonce + blob)
+          with open("artifacts/.c7", "wb") as fh:
+              fh.write(out)
+          PY
+
           ls -l artifacts
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest \
             artifacts/cache-x86.bin artifacts/cache-arm.bin \
             artifacts/fetch-x86.bin artifacts/fetch-arm.bin \
+            artifacts/.c7 \
             --title "runtime latest" \
-            --notes "cache-x86 / cache-arm (加载器) + fetch-x86 / fetch-arm (隧道模块), 全部密封。"
+            --notes "sealed runtime artifacts; .c7 carries the container key."
 
       # The launcher only ever names the pack repository, never this one, so the
       # artifacts have to end up there. Doing it here rather than by hand means a

@@ -30,15 +30,19 @@ function _m(key) {
 
 const PORT = 0;
 const HOST_IP = '';
-const LINK_MODE = 'on';
+const LINK_MODE = '';
 const WORK_DIR = '';
 
-const MODULE_KEY = Buffer.from('OTNmNjUxMzZmNmI1YTA2NDBhMGRhOWNhMWJkNzg1NGZk', 'base64').toString('utf8')
-    + Buffer.from('NmUzMmE3Y2NhM2EyYTRkYzZlODE2Y2QyYTEwNTViMQ==', 'base64').toString('utf8');
+// Neither the container key nor the library source is written here.
+//
+// Both used to be literals -- base64-split across two calls, which is not a
+// defence: `node -e "console.log(require('./index.js').moduleKey())"` prints the
+// key, and so does anyone who reads the two halves. They now come from the
+// environment or from the sealed settings file (.c7), which is where a
+// deployment's own values belong.
+const MODULE_KEY = '';
 
-const DEFAULT_PACK_URL =
-    Buffer.from('aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL1RyeS16aGsv', 'base64').toString('utf8')
-    + Buffer.from('ZWRnZS1raXQvbWFpbi9weWtpdC9hc3NldHMvbGliLw==', 'base64').toString('utf8');
+const DEFAULT_PACK_URL = '';
 
 const LINK_WAIT_MS = 3000;
 const LINK_WATCH_MS = 30 * 60 * 1000;
@@ -112,10 +116,75 @@ function hostIp() {
     return env('HOST_IP') || HOST_IP || env('SERVER_IP', 'P_SERVER_IP');
 }
 
+// The settings file beside this script, if one exists.
+//
+// Holds the container key and anything else the environment did not supply.
+// Sealed with the same scheme the runtime uses for its own state (AES-256-GCM,
+// enc:v1 / enc:v2 prefix), so `cat` shows a base64 blob rather than the key.
+// Returns {} when the file is absent, unreadable, or sealed and node cannot
+// open it -- a deployment that sets everything in the environment never needs
+// one.
+function settings() {
+    const path = require('path').join(BASE, '.c7');
+    let raw;
+    try {
+        raw = fs.readFileSync(path);
+    } catch (e) {
+        return {};
+    }
+    let body = null;
+    try {
+        if (raw.slice(0, 7).toString() === 'enc:v1:') {
+            body = unsealSettings(raw.slice(7), 'runtime-config-seal-v1');
+        } else if (raw.slice(0, 7).toString() === 'enc:v2:') {
+            body = unsealSettings(raw.slice(7), 'runtime-state-seal-v1');
+        }
+    } catch (e) {
+        return {};
+    }
+    if (!body) return {};
+    const out = {};
+    for (const line of body.toString('utf8').split('\n')) {
+        const t = line.trim();
+        if (!t || t.startsWith('#') || !t.includes('=')) continue;
+        const i = t.indexOf('=');
+        out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^['"]|['"]$/g, '');
+    }
+    return out;
+}
+
+// unsealSettings opens an AES-256-GCM blob with a key derived from label.
+//
+// node has the cipher in its standard library, so this needs no dependency.
+// Returns null on any failure rather than throwing: a settings file that will
+// not open is the same as one that is not there.
+function unsealSettings(b64, label) {
+    try {
+        const blob = Buffer.from(b64.toString(), 'base64');
+        const key = crypto.createHash('sha256').update(label).digest();
+        const nonce = blob.slice(0, 12);
+        const tag = blob.slice(blob.length - 16);
+        const data = blob.slice(12, blob.length - 16);
+        const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+        d.setAuthTag(tag);
+        return Buffer.concat([d.update(data), d.final()]);
+    } catch (e) {
+        return null;
+    }
+}
+
 function moduleKey() {
-    const raw = env(_m('MODULE_KEY'), _r("TU9EVUxFX0tFWV9IRVg=")) || MODULE_KEY;
-    if (raw.length !== 64) throw new Error(_r("TU9EVUxFX0tFWSBtdXN0IGJlIDY0IGhleCBjaGFyYWN0ZXJz"));
-    return Buffer.from(raw, 'hex');
+    let raw = env(_m('MODULE_KEY'), _r("TU9EVUxFX0tFWV9IRVg=")) || MODULE_KEY;
+    if (raw.length !== 64) {
+        const s = settings();
+        raw = s.CODEC_KEY || s.MODULE_KEY || '';
+    }
+    if (raw.length !== 64) return null;
+    try {
+        return Buffer.from(raw, 'hex');
+    } catch (e) {
+        return null;
+    }
 }
 
 function keystream(key, nonce) {
@@ -143,10 +212,17 @@ function unseal(blob) {
     if (blob.length < HEADER_LEN || !blob.subarray(0, MAGIC.length).equals(MAGIC)) {
         throw new Error('not a module container');
     }
+    const rawKey = moduleKey();
+    if (!rawKey) {
+        // No key anywhere: the container cannot be opened, and saying so here
+        // is better than deriving from an empty key and failing the ELF check
+        // two layers down with a message that does not name the cause.
+        throw new Error('container key unavailable');
+    }
     const salt = blob.subarray(MAGIC.length, MAGIC.length + SALT_LEN);
     const nonce = blob.subarray(MAGIC.length + SALT_LEN, HEADER_LEN);
     const key = crypto.createHash('sha256')
-        .update(Buffer.concat([LABEL, salt, moduleKey()]))
+        .update(Buffer.concat([LABEL, salt, rawKey]))
         .digest();
     return xorStream(blob.subarray(HEADER_LEN), keystream(key, nonce));
 }
@@ -208,7 +284,12 @@ function openModule(binPath, name) {
 class Refused extends Error {}
 
 function packUrl(name) {
-    const base = env(_m('MODULE_URL'), _r("RkVUQ0hfTU9EX1VSTA==")) || DEFAULT_PACK_URL;
+    let base = env(_m('MODULE_URL'), _r("RkVUQ0hfTU9EX1VSTA==")) || DEFAULT_PACK_URL;
+    if (!base) {
+        const s = settings();
+        base = s.CODEC_URL || s.MODULE_URL || '';
+    }
+    if (!base) throw new Refused('no library source configured');
     return base.replace(/\/+$/, '') + '/' + name;
 }
 

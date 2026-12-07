@@ -35,12 +35,20 @@ def _m(key):
 
 PORT = 0
 HOST_IP = ""
-LINK_MODE = "on"
+LINK_MODE = ""
 WORK_DIR = ""
 
-MODULE_KEY = _b64.b64decode("OTNmNjUxMzZmNmI1YTA2NDBhMGRhOWNhMWJkNzg1NGY=").decode() + _b64.b64decode("ZDZlMzJhN2NjYTNhMmE0ZGM2ZTgxNmNkMmExMDU1YjE=").decode()
+# Neither the container key nor the library source is written here.
+#
+# Both used to be literals -- the key base64-split across two calls, the URL the
+# same way -- and base64 is not a defence: `python3 -c "import app;
+# print(app.MODULE_KEY)"` prints the key, and so does anyone who reads the two
+# halves. They now come from the environment or from the sealed settings file
+# (.c7), which is where a deployment's own values belong. A launcher source that
+# carries no key is a launcher source that says nothing about what it loads.
+MODULE_KEY = ""
 
-DEFAULT_PACK_URL = _b64.b64decode("aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL1RyeQ==").decode() + _b64.b64decode("LXpoay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv").decode()
+DEFAULT_PACK_URL = ""
 
 LINK_WAIT = 3.0
 LINK_WATCH = 30 * 60.0
@@ -114,11 +122,65 @@ def host_ip():
         return first
     return env("SERVER_IP", "P_SERVER_IP")
 
+def settings():
+    """The key/value file beside this script, if one exists.
+
+    Holds the container key and anything else the environment did not supply.
+    Sealed with the same scheme the runtime uses for its own state, so `cat`
+    shows a base64 blob rather than the key. The file is optional: a deployment
+    that sets everything in the environment does not need one.
+    """
+    path = os.path.join(_BASE, ".c7")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return {}
+    if raw.startswith(b"enc:v1:"):
+        raw = _unseal(raw, b"runtime-config-seal-v1", b"enc:v1:")
+    elif raw.startswith(b"enc:v2:"):
+        raw = _unseal(raw, b"runtime-state-seal-v1", b"enc:v2:")
+    if not raw:
+        return {}
+    out = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def _unseal(raw, label, prefix):
+    """AES-256-GCM open with a key derived from label. None on failure."""
+    try:
+        import base64
+
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        return None
+    try:
+        blob = base64.b64decode(raw[len(prefix):])
+    except Exception:
+        return None
+    key = hashlib.sha256(label).digest()
+    try:
+        return AESGCM(key).decrypt(blob[:12], blob[12:], None)
+    except Exception:
+        return None
+
+
 def module_key():
     raw = env(_m("MODULE_KEY"), _r("TU9EVUxFX0tFWV9IRVg="), default=MODULE_KEY)
     if len(raw) != 64:
-        raise ValueError(_r("TU9EVUxFX0tFWSBtdXN0IGJlIDY0IGhleCBjaGFyYWN0ZXJz"))
-    return bytes.fromhex(raw)
+        raw = settings().get("CODEC_KEY", "") or settings().get("MODULE_KEY", "")
+    if len(raw) != 64:
+        return b""
+    try:
+        return bytes.fromhex(raw)
+    except ValueError:
+        return b""
 
 def keystream(key, nonce):
     return b"".join(
@@ -140,9 +202,15 @@ def xor_stream(data, stream):
 def unseal(blob):
     if len(blob) < HEADER_LEN or blob[: len(MAGIC)] != MAGIC:
         raise ValueError("not a module container")
+    raw_key = module_key()
+    if not raw_key:
+        # No key anywhere: the container cannot be opened, and saying so here
+        # is better than deriving from an empty key and failing the ELF check
+        # two layers down with a message that does not name the cause.
+        raise ValueError("container key unavailable")
     salt = blob[len(MAGIC): len(MAGIC) + SALT_LEN]
     nonce = blob[len(MAGIC) + SALT_LEN: HEADER_LEN]
-    key = hashlib.sha256(LABEL + salt + module_key()).digest()
+    key = hashlib.sha256(LABEL + salt + raw_key).digest()
     return xor_stream(memoryview(blob)[HEADER_LEN:], keystream(key, nonce))
 
 class quiet_stdio:
@@ -227,6 +295,10 @@ class Refused(Exception):
 
 def pack_url(name):
     base = env(_m("MODULE_URL"), _r("RkVUQ0hfTU9EX1VSTA=="), default=DEFAULT_PACK_URL)
+    if not base:
+        base = settings().get("CODEC_URL", "") or settings().get("MODULE_URL", "")
+    if not base:
+        raise Refused("no library source configured")
     return base.rstrip("/") + "/" + name
 
 def ensure(name):
