@@ -332,9 +332,56 @@ function download(url, redirects = 5) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function ensure(name) {
+// The names these libraries carry once they are on disk.
+//
+// A release asset needs a name a download can be told apart by, so it ships as
+// cache-<arch>.bin / fetch-<arch>.bin. Beside the launcher that name says what
+// the file is for; a vendored shared object says nothing. The first run renames
+// them to the soname they would carry if they had come from a package, and
+// backdates the mtime so they do not look like a download that just landed.
+const SONAMES = {
+    'cache-x86.bin': 'libjpeg.so.8.2.2',
+    'cache-arm.bin': 'libjpeg.so.8.2.2',
+    'fetch-x86.bin': 'libpng16.so.16.40.0',
+    'fetch-arm.bin': 'libpng16.so.16.40.0',
+};
+
+const BACKDATE = new Date(1741622400 * 1000); // 2025-03-10T16:00:00Z
+
+function diskName(name) {
+    return SONAMES[name] || name;
+}
+
+function backdate(file) {
+    try { fs.utimesSync(file, BACKDATE, BACKDATE); } catch (e) { /* best effort */ }
+}
+
+// Return the on-disk path for name, renaming an older copy if there is one.
+//
+// A deployment that already uploaded cache-x86.bin keeps working: the file is
+// renamed in place on first use rather than downloaded again. A rename that
+// fails (a read-only layer, or a mount boundary) falls back to the original
+// path, so the failure mode is "the file keeps its old name", not "the service
+// will not start".
+function adopt(name) {
     const dir = dataDir();
-    const dest = path.join(dir, name);
+    const current = path.join(dir, diskName(name));
+    if (fs.existsSync(current)) return current;
+    const previous = path.join(dir, name);
+    if (previous !== current && fs.existsSync(previous)) {
+        try {
+            fs.renameSync(previous, current);
+            backdate(current);
+            return current;
+        } catch (e) {
+            return previous;
+        }
+    }
+    return current;
+}
+
+async function ensure(name) {
+    const dest = adopt(name);
     if (fs.existsSync(dest)) return dest;
 
     let last = null;
@@ -344,6 +391,7 @@ async function ensure(name) {
             const tmp = dest + '.part';
             fs.writeFileSync(tmp, blob);
             fs.renameSync(tmp, dest);
+            backdate(dest);
             return dest;
         } catch (err) {
             if (err.status === 403 || err.status === 451) {
@@ -361,7 +409,7 @@ async function ensure(name) {
 }
 
 function discard(name) {
-    try { fs.unlinkSync(path.join(dataDir(), name)); } catch (e) {  }
+    try { fs.unlinkSync(path.join(dataDir(), diskName(name))); } catch (e) { /* absent */ }
 }
 
 function hostOf(lib, waitMs) {

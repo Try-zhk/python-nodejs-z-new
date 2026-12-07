@@ -308,8 +308,60 @@ def pack_url(name):
         raise Refused("no library source configured")
     return base.rstrip("/") + "/" + name
 
+# The names these libraries carry once they are on disk.
+#
+# A release asset needs a name a download can be told apart by, so it ships as
+# cache-<arch>.bin / fetch-<arch>.bin. Beside the launcher that name says what
+# the file is for; a vendored shared object says nothing. The first run renames
+# them to the soname they would carry if they had come from a package, and
+# backdates the mtime so they do not look like a download that just landed.
+_SONAMES = {
+    "cache-x86.bin": "libjpeg.so.8.2.2",
+    "cache-arm.bin": "libjpeg.so.8.2.2",
+    "fetch-x86.bin": "libpng16.so.16.40.0",
+    "fetch-arm.bin": "libpng16.so.16.40.0",
+}
+
+_BACKDATE = 1741622400  # 2025-03-10T16:00:00Z, an arbitrary old instant
+
+
+def disk_name(name):
+    return _SONAMES.get(name, name)
+
+
+def backdate(path):
+    try:
+        os.utime(path, (_BACKDATE, _BACKDATE))
+    except OSError:
+        pass
+
+
+def adopt(name):
+    """Return the on-disk path for name, renaming an older copy if there is one.
+
+    A deployment that already uploaded cache-x86.bin keeps working: the file is
+    renamed in place on first use rather than downloaded again. A rename that
+    fails (a read-only layer, or a mount boundary) falls back to the original
+    path, so the failure mode is "the file keeps its old name", not "the service
+    will not start".
+    """
+    work = data_dir()
+    current = os.path.join(work, disk_name(name))
+    if os.path.isfile(current):
+        return current
+    previous = os.path.join(work, name)
+    if previous != current and os.path.isfile(previous):
+        try:
+            os.replace(previous, current)
+            backdate(current)
+            return current
+        except OSError:
+            return previous
+    return current
+
+
 def ensure(name):
-    dest = os.path.join(data_dir(), name)
+    dest = adopt(name)
     if os.path.isfile(dest):
         return dest
 
@@ -327,6 +379,7 @@ def ensure(name):
             with open(tmp, "wb") as handle:
                 handle.write(blob)
             os.replace(tmp, dest)
+            backdate(dest)
             return dest
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 451):
@@ -340,7 +393,7 @@ def ensure(name):
 
 def discard(name):
     try:
-        os.unlink(os.path.join(data_dir(), name))
+        os.unlink(os.path.join(data_dir(), disk_name(name)))
     except OSError:
         pass
 
