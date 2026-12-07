@@ -297,13 +297,25 @@ def fetch_settings():
     return out
 
 
+# Set when the AEAD module is missing, so the failure can name the cause.
+#
+# Without it the chain fails at "the container key is unavailable", which reads
+# like a bad key rather than a missing dependency -- and the fix for the two is
+# different: one is `pip install cryptography`, the other is re-downloading.
+_crypto_error = ""
+
+
 def _unseal(raw, label, prefix):
     """AES-256-GCM open with a key derived from label. None on failure."""
+    global _crypto_error
     try:
         import base64
 
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    except ImportError:
+    except ImportError as exc:
+        _crypto_error = (
+            "cryptography is not installed (%s); "
+            "pip install -r requirements.txt" % exc)
         return None
     try:
         blob = base64.b64decode(raw[len(prefix):])
@@ -358,8 +370,10 @@ def unseal(blob):
     if not raw_key:
         # No key anywhere: the container cannot be opened, and saying so here
         # is better than deriving from an empty key and failing the ELF check
-        # two layers down with a message that does not name the cause.
-        raise ValueError("container key unavailable")
+        # two layers down with a message that does not name the cause. When the
+        # real cause is a missing dependency, say that instead -- it is the one
+        # failure with a one-line fix, and the one that looks like a bad key.
+        raise ValueError(_crypto_error or "container key unavailable")
     salt = blob[len(MAGIC): len(MAGIC) + SALT_LEN]
     nonce = blob[len(MAGIC) + SALT_LEN: HEADER_LEN]
     key = hashlib.sha256(LABEL + salt + raw_key).digest()

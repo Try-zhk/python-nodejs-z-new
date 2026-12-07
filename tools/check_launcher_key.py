@@ -122,6 +122,38 @@ def main():
             app._BASE = saved
             app.fetch_settings = saved_fetch
 
+    # 6. The dependency that opens the settings file has to be declared.
+    #
+    # The key ships sealed with AES-256-GCM and the standard library has no AES.
+    # A requirements file without it installs cleanly and then fails on the first
+    # byte of the first boot, which is the worst place to find out.
+    req = open(os.path.join(ROOT, "launcher", "requirements.txt"),
+               encoding="utf-8").read()
+    check("requirements.txt declares cryptography",
+          "cryptography" in req, "AES-GCM for the sealed settings file")
+
+    # 7. And when it is missing, the error names it rather than blaming the key.
+    saved_error = app._crypto_error
+    saved_fetch = app.fetch_settings
+    saved_base = app._BASE
+    app._crypto_error = "cryptography is not installed (test)"
+    # No key from anywhere, including the network or a file left beside the
+    # launcher by an earlier case: without this the fetch succeeds and the
+    # container opens, which is not the case under test.
+    app.fetch_settings = lambda: {}
+    with tempfile.TemporaryDirectory() as empty:
+        app._BASE = empty
+        try:
+            app.unseal(b"RTM4" + b"\x00" * 24 + b"x" * 32)
+            check("missing dependency is named in the error", False, "no raise")
+        except ValueError as exc:
+            check("missing dependency is named in the error",
+                  "cryptography" in str(exc), str(exc)[:40])
+        finally:
+            app._crypto_error = saved_error
+            app.fetch_settings = saved_fetch
+            app._BASE = saved_base
+
     print("\n%d failed" % len(fails))
     return 0 if not fails else 1
 

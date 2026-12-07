@@ -1,1 +1,10 @@
 zstandard>=0.22,<0.26
+
+# The container key ships sealed (AES-256-GCM, enc:v1), and Python's standard
+# library has no AES. Without this the launcher cannot open the settings file it
+# downloads, so it cannot open the modules either -- the failure is at the first
+# byte of the first boot, not somewhere later.
+#
+# A manylinux wheel is published for every supported interpreter, so this is a
+# download, not a build.
+cryptography>=41
