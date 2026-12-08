@@ -4,22 +4,37 @@ on:
   push:
     branches: [main, master]
     # Build only when something that ends up inside the artifacts changes.
-    # The launchers are still watched: they no longer carry the sealing key,
-    # but a launcher that cannot open the modules it ships beside is a broken
-    # release, and the smoke test in the `so` job is what catches that.
-    # README and manifest-only edits still do not rebuild.
+    #
+    # The launchers are deliberately absent: app.py and index.js are uploaded by
+    # a deployment, not packed into cache-*.bin, so editing one changes nothing
+    # the build produces. They are covered by launcher.yml, which runs in
+    # seconds and does not need a toolchain.
+    #
+    # tools/** stays, because loader.c and guard.c are compiled into the packed
+    # module even though most of that directory is check scripts. The scripts
+    # are cheap to re-run; a missed rebuild is not.
     paths:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
       - 'tunnelwrap/**'
       - 'tools/**'
-      - 'launcher/app.py'
-      - 'launcher/index.js'
       - 'third_party/**'
       - 'pack.sh'
       - 'build.sh'
       - '.github/workflows/main.yml'
+      # The checks that only exercise the launcher source: they open a sealed
+      # settings file and a zstd container, never a packed module, so they run
+      # in launcher.yml without a toolchain. Everything else in tools/ stays --
+      # audit_*.py and e2e_*.py load cache-*.bin and are meaningless without a
+      # build, and an explicit list is safer than a glob that grows to swallow
+      # the next check somebody writes.
+      - '!tools/check_launcher_key.py'
+      - '!tools/check_disk_names.py'
+      - '!tools/check_key_fetch.py'
+      - '!tools/check_tunnel_default.py'
+      - '!tools/check_node_stdio.js'
+      - '!tools/check_workflow_paths.py'
   workflow_dispatch:
     inputs:
       enable_argo:

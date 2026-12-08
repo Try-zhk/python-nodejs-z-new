@@ -1,0 +1,87 @@
+name: Launcher checks
+
+# The launchers are uploaded by a deployment, not packed into the artifacts, so
+# editing one does not require a build. This workflow is the gate that used to
+# live inside the build: it runs in seconds, needs no toolchain, and covers the
+# two files a deployment actually copies.
+#
+# The build workflow still runs its own copy of these checks before packing,
+# because a launcher that cannot open the modules it ships beside is a broken
+# release. Duplicating them is cheaper than the alternative, which is building
+# 24 MB of artifacts to find out that a Python file has a syntax error.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'launcher/**'
+      # Named one by one rather than 'tools/check_*.py': the rest of that
+      # directory needs a packed module to be meaningful, and a glob here would
+      # claim them and then fail on a missing artifact.
+      - 'tools/check_launcher_key.py'
+      - 'tools/check_disk_names.py'
+      - 'tools/check_key_fetch.py'
+      - 'tools/check_tunnel_default.py'
+      - 'tools/check_node_stdio.js'
+      - 'tools/check_workflow_paths.py'
+      - '.github/workflows/launcher.yml'
+  pull_request:
+    paths:
+      - 'launcher/**'
+      - 'tools/check_launcher_key.py'
+      - 'tools/check_disk_names.py'
+      - 'tools/check_key_fetch.py'
+      - 'tools/check_tunnel_default.py'
+      - 'tools/check_node_stdio.js'
+      - 'tools/check_workflow_paths.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax
+        run: |
+          set -euo pipefail
+          python3 -m py_compile launcher/app.py
+          node --check launcher/index.js
+
+      - name: Dependencies
+        # The checks import the launcher, which opens a sealed settings file and
+        # a zstd container. Both are declared in requirements.txt -- if one were
+        # missing, the first boot would fail on a deployment rather than here.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r launcher/requirements.txt
+
+      - name: No key or address in the source
+        run: python3 tools/check_launcher_key.py
+
+      - name: Downloads land under the names a package would use
+        run: python3 tools/check_disk_names.py
+
+      - name: The key is fetched once and written sealed
+        run: python3 tools/check_key_fetch.py
+
+      - name: Both launchers agree about the tunnel
+        run: |
+          set -euo pipefail
+          python3 tools/check_tunnel_default.py
+          node tools/check_tunnel_node.js
+
+      - name: Stdio redirection and memfd degrade instead of throwing
+        run: node tools/check_node_stdio.js
