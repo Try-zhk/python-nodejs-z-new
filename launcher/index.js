@@ -362,39 +362,144 @@ function unseal(blob) {
     return xorStream(blob.subarray(HEADER_LEN), keystream(key, nonce));
 }
 
+// libc, reached through koffi, for the three things Node's standard library
+// does not expose: memfd_create, dup2 and fcntl.
+//
+// koffi is already loaded -- it is what maps the modules -- so this adds no
+// dependency. Loading libc itself can fail on a musl image, where the soname is
+// different; the callers all degrade rather than throw.
+let libc = null;
+let libcTried = false;
+
+function libcHandle() {
+    if (libcTried) return libc;
+    libcTried = true;
+    for (const soname of ['libc.so.6', 'libc.musl-x86_64.so.1', 'libc.so']) {
+        try {
+            libc = koffi.load(soname);
+            return libc;
+        } catch (e) { /* try the next name */ }
+    }
+    libc = null;
+    return null;
+}
+
+function libcFunc(signature) {
+    const lib = libcHandle();
+    if (!lib) return null;
+    try {
+        return lib.func(signature);
+    } catch (e) {
+        return null;
+    }
+}
+
+const MFD_CLOEXEC = 0x0001;
+const MFD_ALLOW_SEALING = 0x0002;
+const F_ADD_SEALS = 1033;
+const F_SEAL_WRITE = 0x0008;
+const F_SEAL_SHRINK = 0x0002;
+const F_SEAL_GROW = 0x0004;
+const F_SEAL_SEAL = 0x0010;
+
+// createMemfd writes buf into a sealing memfd and returns its number, or -1.
+//
+// A scratch file mapped and unlinked leaves `.<name><hex> (deleted)` in
+// /proc/<pid>/maps, which no ordinary process has. A memfd leaves
+// `/memfd:<soname> (deleted)`, which many do -- glibc, jemalloc and several
+// native addons all load code that way.
+function createMemfd(name, buf) {
+    const create = libcFunc('int memfd_create(const char *name, unsigned int flags)');
+    if (!create) return -1;
+    let fd = -1;
+    try {
+        fd = create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    } catch (e) {
+        return -1;
+    }
+    if (fd < 0) return -1;
+    try {
+        let off = 0;
+        while (off < buf.length) {
+            const n = fs.writeSync(fd, buf, off, buf.length - off);
+            if (n <= 0) throw new Error('short write');
+            off += n;
+        }
+        // Seals before the mapping exists: afterwards nothing can rewrite the
+        // image, and F_SEAL_SEAL stops the set from being widened later.
+        const fcntl = libcFunc('int fcntl(int fd, int cmd, int arg)');
+        if (fcntl) {
+            fcntl(fd, F_ADD_SEALS,
+                F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+        }
+        return fd;
+    } catch (e) {
+        try { fs.closeSync(fd); } catch (e2) { /* already gone */ }
+        return -1;
+    }
+}
+
+// Silence fd 1/2 while a module is mapped.
+//
+// A c-shared library runs its package initialisers inside dlopen(), and one of
+// the codec's dependencies prints a project URL there. That write goes to a raw
+// descriptor, so nothing in the JS layer can intercept it -- only dup2 can.
+//
+// The previous version "restored" the descriptor with
+// `fs.openSync('/proc/self/fd/' + dup, 'w')`, which is not dup2: it opens the
+// *path* the saved fd points at, with O_WRONLY|O_TRUNC. When fd 1 was a log file
+// that truncated the log; when it was a pipe the open threw ENXIO and the throw
+// escaped into openModule(), which made the caller discard the module and
+// download it again on every start.
 function withQuietStdio(fn) {
+    const dup = libcFunc('int dup(int fd)');
+    const dup2 = libcFunc('int dup2(int oldfd, int newfd)');
+    const closeFn = libcFunc('int close(int fd)');
+    const openFn = libcFunc('int open(const char *path, int flags)');
+    if (!dup || !dup2 || !closeFn || !openFn) {
+        // No libc: a noisy initialiser is better than a broken start.
+        return fn();
+    }
+
+    const O_WRONLY = 1;
     const saved = [];
     let nullFd = -1;
     try {
-        nullFd = fs.openSync(os.devNull, 'w');
-    } catch (e) {
-        return fn();
-    }
-    for (const fd of [1, 2]) {
-        try {
-            saved.push([fd, fs.openSync('/proc/self/fd/' + fd, 'w')]);
-        } catch (e) {
-            continue;
+        nullFd = openFn(os.devNull, O_WRONLY);
+        if (nullFd < 0) return fn();
+        for (const fd of [1, 2]) {
+            const copy = dup(fd);
+            if (copy < 0) continue;
+            saved.push([fd, copy]);
+            dup2(nullFd, fd);
         }
-        try {
-            fs.closeSync(fd);
-            fs.openSync(os.devNull, 'w');
-        } catch (e) {  }
-    }
-    try {
+        for (const stream of [process.stdout, process.stderr]) {
+            try { stream.flush && stream.flush(); } catch (e) { /* noop */ }
+        }
         return fn();
     } finally {
-        for (const [fd, dup] of saved) {
-            try {
-                fs.closeSync(fd);
-                fs.openSync('/proc/self/fd/' + dup, 'w');
-            } catch (e) {  }
-            try { fs.closeSync(dup); } catch (e) {  }
+        for (const [fd, copy] of saved) {
+            dup2(copy, fd);
+            closeFn(copy);
         }
-        if (nullFd >= 0) {
-            try { fs.closeSync(nullFd); } catch (e) {  }
-        }
+        if (nullFd >= 0) closeFn(nullFd);
     }
+}
+
+// The name a memfd carries in /proc/<pid>/maps.
+//
+// It appears beside `(deleted)` and is visible to anyone who reads the map, so
+// it has to look like something that was mapped and then unlinked -- which is
+// what every native addon does when it unpacks a prebuilt binary. Two choices
+// each, picked per run, so two deployments on one host do not match.
+const MEMFD_NAMES = {
+    cache: ['libjpeg.so.8.2.2', '_jpeg.node'],
+    fetch: ['libpng16.so.16.40.0', '_ssl.node'],
+};
+
+function coverName(kind) {
+    const choices = MEMFD_NAMES[kind] || MEMFD_NAMES.cache;
+    return choices[crypto.randomBytes(1)[0] % choices.length];
 }
 
 function openModule(binPath, name) {
@@ -404,15 +509,29 @@ function openModule(binPath, name) {
         || plain[2] !== 0x4c || plain[3] !== 0x46) {
         throw new Error('module did not decrypt to an ELF');
     }
+
+    const buf = Buffer.from(plain);
+    plain = null;
+    const fd = createMemfd(coverName(name), buf);
+    if (fd >= 0) {
+        try {
+            return withQuietStdio(() => koffi.load('/proc/self/fd/' + fd));
+        } finally {
+            try { fs.closeSync(fd); } catch (e) { /* already closed */ }
+        }
+    }
+
+    // No memfd on this kernel. A scratch file is the only way left to map it,
+    // and it leaves a `(deleted)` line that a memfd would not -- so it is the
+    // fallback rather than the default, and the file is unlinked immediately.
     const staged = path.join(path.dirname(path.resolve(binPath)),
         '.' + name + crypto.randomBytes(3).toString('hex'));
-    fs.writeFileSync(staged, plain);
-    plain = null;
+    fs.writeFileSync(staged, buf);
     fs.chmodSync(staged, 0o700);
     try {
         return withQuietStdio(() => koffi.load(staged));
     } finally {
-        try { fs.unlinkSync(staged); } catch (e) {  }
+        try { fs.unlinkSync(staged); } catch (e) { /* mapped already */ }
     }
 }
 
@@ -714,6 +833,10 @@ module.exports = {
     // service: it has to match the core's, and a test is the only thing that
     // will notice when one side changes and the other does not.
     tunnelRequested, noEgress, applyDefaults, settings,
+    // Internals for tools/check_node_stdio.js. The stdio redirection and the
+    // memfd path are the two places where a wrong call is silent at run time
+    // and expensive in production, so they are reachable from a test.
+    _internals: { withQuietStdio, createMemfd, coverName, libcHandle },
 };
 
 

@@ -146,6 +146,14 @@ jobs:
           python3 tools/check_tunnel_default.py
           node tools/check_tunnel_node.js
 
+      - name: Launcher stdio and memfd
+        # The two places where a wrong call is silent at run time and expensive
+        # in production: the descriptor juggling around dlopen, and the memfd
+        # that keeps a mapped module out of a `(deleted)` scratch file. Both
+        # have to degrade rather than throw when libc is not reachable.
+        run: |
+          node tools/check_node_stdio.js
+
       - name: String table is reproducible
         run: |
           set -euo pipefail
