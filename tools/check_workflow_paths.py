@@ -61,7 +61,7 @@ def load_paths(name):
 
 
 CASES = [
-    # path, expected workflows (subset of {'main.yml', 'launcher.yml'})
+    # 路径, 应该触发的 workflow（{'main.yml', 'launcher.yml'} 的子集）
     ("core.go", {"main.yml"}),
     ("retire.go", {"main.yml"}),
     ("go.mod", {"main.yml"}),
@@ -71,7 +71,7 @@ CASES = [
     ("build.sh", {"main.yml"}),
     (".github/workflows/main.yml", {"main.yml"}),
 
-    # Compiled into the packed module: must rebuild.
+    # 编进产物里：必须重新构建。
     ("tools/loader.c", {"main.yml"}),
     ("tools/guard.c", {"main.yml"}),
     ("tools/guard.h", {"main.yml"}),
@@ -79,23 +79,40 @@ CASES = [
     ("tools/gen_guard_strings.py", {"main.yml"}),
     ("tools/publish_pack.py", {"main.yml"}),
 
-    # Check scripts: no build.
+    # 要加载 cache-*.bin 才能跑的检查：main.yml 重新包含进来。
+    ("tools/audit_disguise.py", {"main.yml"}),
+    ("tools/audit_egress.py", {"main.yml"}),
+    ("tools/e2e_http.py", {"main.yml"}),
+    ("tools/check_assets.py", {"main.yml"}),
+    ("tools/check_disk_secrets.py", {"main.yml"}),
+    ("tools/check_memfd.py", {"main.yml"}),
+    ("tools/check_no_false_positive.py", {"main.yml"}),
+    ("tools/check_recovery.py", {"main.yml"}),
+    ("tools/check_supervisor.py", {"main.yml"}),
+    ("tools/check_tls_not_rate_limited.py", {"main.yml"}),
+    ("tools/check_woff2.py", {"main.yml"}),
+
+    # 只碰启动器的检查：launcher.yml，不构建。
     ("tools/check_launcher_key.py", {"launcher.yml"}),
     ("tools/check_disk_names.py", {"launcher.yml"}),
     ("tools/check_key_fetch.py", {"launcher.yml"}),
     ("tools/check_tunnel_default.py", {"launcher.yml"}),
     ("tools/check_node_stdio.js", {"launcher.yml"}),
+    ("tools/check_tunnel_node.js", {"launcher.yml"}),
     ("tools/check_workflow_paths.py", {"launcher.yml"}),
-    ("tools/check_memfd.py", {"main.yml"}),
-    ("tools/audit_disguise.py", {"main.yml"}),
-    ("tools/e2e_http.py", {"main.yml"}),
+    ("tools/check_comments_zh.py", {"launcher.yml"}),
+    # 新写的检查脚本默认不构建——main.yml 的通配排除会接住它。
+    ("tools/check_something_new.py", {"launcher.yml"}),
 
-    # The files a deployment uploads: no build.
+    # 调试工具：哪个都不跑。
+    ("tools/dump_woff2.py", set()),
+
+    # 部署要上传的文件：不构建。
     ("launcher/app.py", {"launcher.yml"}),
     ("launcher/index.js", {"launcher.yml"}),
     ("launcher/requirements.txt", {"launcher.yml"}),
 
-    # Documentation: no workflow at all.
+    # 文档：哪个都不跑。
     ("DEPLOY.md", set()),
     ("README.md", set()),
 ]
