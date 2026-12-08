@@ -24,6 +24,7 @@ on:
       - 'tools/check_tunnel_default.py'
       - 'tools/check_node_stdio.js'
       - 'tools/check_workflow_paths.py'
+      - 'tools/check_comments_zh.py'
       - '.github/workflows/launcher.yml'
   pull_request:
     paths:
@@ -34,6 +35,7 @@ on:
       - 'tools/check_tunnel_default.py'
       - 'tools/check_node_stdio.js'
       - 'tools/check_workflow_paths.py'
+      - 'tools/check_comments_zh.py'
   workflow_dispatch:
 
 permissions:
@@ -85,3 +87,9 @@ jobs:
 
       - name: Stdio redirection and memfd degrade instead of throwing
         run: node tools/check_node_stdio.js
+
+      - name: Comments are in Chinese
+        # 这两份文件是给一个说中文的运维读的。一条英文注释不是错误，但它会一直
+        # 留在那里，因为没人会为了改一句注释去翻文件。让它在提交时就失败，
+        # 比事后靠人发现要省事。
+        run: python3 tools/check_comments_zh.py
