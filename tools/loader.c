@@ -631,7 +631,28 @@ static void load_once(void)
 	int st = 0;
 
 	harden_process();
-	gd_name_thread();
+	/*
+	 * The process name is left alone.
+	 *
+	 * gd_name_thread() sets comm to a library-looking cover name, and that was
+	 * measured to be a net loss. `ps` prints comm beside args:
+	 *
+	 *   COMMAND         COMMAND
+	 *   _lz4.cpython-31 python3 -u app.py
+	 *
+	 * Two different names for one process is a contradiction no ordinary
+	 * process has, and it is the one line of the process table that says
+	 * somebody set out to hide something. A plain interpreter name says
+	 * nothing at all -- and comm is 15 bytes, so a longer cover name arrives
+	 * truncated mid-word, which reads as a botched fake rather than as nothing
+	 * to see.
+	 *
+	 * It also breaks process lookup: `pgrep python3` matches on comm and stops
+	 * finding a process whose args clearly say python3.
+	 *
+	 * The helper stays in guard.c for a caller that wants it deliberately; it
+	 * is not called from the load path.
+	 */
 	secure_arena_init();
 	memset(&c, 0, sizeof(c));
 

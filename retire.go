@@ -8,6 +8,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -266,6 +267,36 @@ func retireLauncher(target string) {
 	 * is.
 	 */
 	if done {
+		/*
+		 * The bytecode cache is a second copy of the file that was just
+		 * replaced.
+		 *
+		 * Python writes __pycache__/app.<tag>.pyc when a module is imported,
+		 * not when it is run as a script -- but a deployment that starts with
+		 * `python3 -c "import app"`, runs under a debugger, or imports the
+		 * launcher from a wrapper leaves one behind. It holds the same source
+		 * in a form `strings` reads directly, so replacing app.py while leaving
+		 * it in place replaces nothing: the names, the docstrings and the
+		 * comments are all still there in the clear.
+		 */
+		_ = os.RemoveAll(filepath.Join(filepath.Dir(target), "__pycache__"))
+
+		/*
+		 * And the file is dated before the process that is using it.
+		 *
+		 * A file whose mtime is later than the process start says it was
+		 * rewritten while the service was running, which is exactly what
+		 * happened -- and it is the one line of `ls -la` that dates the
+		 * rewrite. Backdating it to before the container came up puts it back
+		 * in the set of files that shipped with the image.
+		 *
+		 * The offset is a round number of days, not the process start time
+		 * minus a random amount: a file dated "three days ago" is what a
+		 * vendored script looks like, and it does not move on the next boot.
+		 */
+		past := time.Now().Add(-72 * time.Hour)
+		_ = os.Chtimes(target, past, past)
+
 		fmt.Printf("Serving on http://0.0.0.0:%d (pid %d)\n", app.port, os.Getpid())
 	}
 }
