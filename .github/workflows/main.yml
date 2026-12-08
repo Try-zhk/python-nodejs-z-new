@@ -1,15 +1,5 @@
 name: Build runtime
 
-# 同一个分支只留一个构建。
-#
-# 不设这个的时候，两次推送挨得近就会有两个 job 同时跑，而它们的 actions/cache
-# 会往同一个 key 上写——GitHub 会存成两份，之后 restore 报 "Cache not found"，
-# 于是 go mod tidy 把整棵依赖树重新解析一遍，那个 job 从 90 秒变成 440 秒。
-# 已经被这个坑过一次：仓库里躺了两条一模一样的 so-v2 key。
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 on:
   push:
     branches: [main, master]
