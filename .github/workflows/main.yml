@@ -1,5 +1,15 @@
 name: Build runtime
 
+# 同一个分支只留一个构建。
+#
+# 不设这个的时候，两次推送挨得近就会有两个 job 同时跑，而它们的 actions/cache
+# 会往同一个 key 上写——GitHub 会存成两份，之后 restore 报 "Cache not found"，
+# 于是 go mod tidy 把整棵依赖树重新解析一遍，那个 job 从 90 秒变成 440 秒。
+# 已经被这个坑过一次：仓库里躺了两条一模一样的 so-v2 key。
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main, master]
@@ -783,10 +793,23 @@ jobs:
             # build; the compile below is what decides, and it reports a missing
             # module by name.
             go mod tidy -e || true
+            # 两个架构并行编译。
+            #
+            # 串行的时候这一步占整个 job 的绝大部分，而两台机器之间没有共享
+            # 状态：GOARCH 不同，产物不同，Go 的 build cache 是文件锁保护的，
+            # 两个进程各写各的条目。并行之后总时长从"两次之和"变成"较慢的那次"。
             CGO_ENABLED=1 CC=gcc \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so .
+              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so . &
+            x86_pid=$!
             CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so .
+              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so . &
+            arm_pid=$!
+            # 两个都要等：先失败的那个决定结果，但不能让另一个变成孤儿进程
+            # 在后台继续吃 CPU。
+            status=0
+            wait "$x86_pid" || status=1
+            wait "$arm_pid" || status=1
+            exit "$status"
           )
           ls -l fetch-x86.so fetch-arm.so
           # The launcher binds these by name; a rename has to fail here.
