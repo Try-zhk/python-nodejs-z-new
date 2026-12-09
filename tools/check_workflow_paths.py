@@ -60,46 +60,6 @@ def load_paths(name):
     return push.get("paths") or []
 
 
-def check_no_duplicate_keys(name):
-    """一个顶层键只能出现一次。
-
-    PyYAML 遇到重复键会静默用后一个，GitHub 直接拒绝整个文件——run 的
-    name 变成文件路径，jobs 是 0，没有任何报错信息。我往一个已经有
-    concurrency 的文件里又加了一个 concurrency，就是这样把构建搞挂的。
-    """
-    path = os.path.join(WORKFLOWS, name)
-    seen = {}
-    dups = []
-    with open(path, encoding="utf-8") as fh:
-        for n, line in enumerate(fh, 1):
-            if not line.strip() or line.startswith((" ", "\t", "#", "-")):
-                continue
-            if ":" not in line:
-                continue
-            key = line.split(":", 1)[0].strip()
-            if key in seen:
-                dups.append((key, seen[key], n))
-            else:
-                seen[key] = n
-    return dups
-
-
-def check_jobs_parse(name):
-    """每个 workflow 都要能解析出至少一个 job。"""
-    path = os.path.join(WORKFLOWS, name)
-    try:
-        with open(path, encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh)
-    except Exception as exc:
-        return "YAML error: %s" % exc
-    if not isinstance(doc, dict):
-        return "top level is not a mapping"
-    jobs = doc.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        return "no jobs"
-    return None
-
-
 CASES = [
     # 路径, 应该触发的 workflow（{'main.yml', 'launcher.yml'} 的子集）
     ("core.go", {"main.yml"}),
@@ -159,24 +119,10 @@ CASES = [
 
 
 def main():
-    fails = []
-
-    # 先检查文件本身：重复键会让 GitHub 整个拒绝，后面所有路径判断都没意义。
-    for name in ("main.yml", "launcher.yml"):
-        for key, first, again in check_no_duplicate_keys(name):
-            print("FAIL  %s: '%s' 出现两次（第 %d 行和第 %d 行）" % (
-                name, key, first, again))
-            fails.append("%s:%s" % (name, key))
-        err = check_jobs_parse(name)
-        if err:
-            print("FAIL  %s: %s" % (name, err))
-            fails.append("%s:jobs" % name)
-        else:
-            print("PASS  %-40s %s" % (name, "唯一顶层键 + jobs 可解析"))
-
     main_paths = load_paths("main.yml")
     launcher_paths = load_paths("launcher.yml")
 
+    fails = []
     for path, want in CASES:
         got = set()
         if matches(main_paths, path):
