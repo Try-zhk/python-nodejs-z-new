@@ -35,7 +35,11 @@ cd "$(dirname "$0")"
 # -maes 保留：AES-NI 是 2008 年后的 CPU 都有的特性，QUIC 握手依赖它。
 export GOAMD64="${GOAMD64:-v1}"
 export GOARM64="${GOARM64:-v8.0}"
-export CGO_CFLAGS="${CGO_CFLAGS:--O2 -march=x86-64 -maes -mno-avx -mno-avx2}"
+# 只在 x86 上设 CGO_CFLAGS：aarch64 的 gcc 不认识 -maes / -mno-avx，
+# 直接报 unrecognized command-line option。
+if [ "$(go env GOARCH)" = "amd64" ]; then
+	export CGO_CFLAGS="${CGO_CFLAGS:--O2 -march=x86-64 -maes -mno-avx -mno-avx2}"
+fi
 
 TAGS="${TAGS:-with_quic with_utls}"
 ARCH="$(go env GOARCH)"

@@ -810,12 +810,17 @@ jobs:
             # -march=x86-64 把目标降到 x86-64 基线（SSE2），-mno-avx/-mno-avx2
             # 再显式排除两条向量路径。-maes 留着：AES-NI 是 2008 年后的 CPU 都有
             # 的基线特性，QUIC 握手要用它，关掉会让隧道慢好几倍。
-            CGO_ENABLED=1 CC=gcc \
+            # CGO_CFLAGS 只给 x86 那一条，用 env 挂在命令上而不是 export。
+            #
+            # 之前把它写成 `CGO_CFLAGS=... go build ... &`，那个赋值在子 shell 里
+            # 也会被第二条命令继承——而 aarch64 的 gcc 不认识 -maes / -mno-avx，
+            # 直接报 unrecognized command-line option。
+            env CGO_ENABLED=1 CC=gcc \
               CGO_CFLAGS="-O2 -march=x86-64 -maes -mno-avx -mno-avx2" \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so . &
+              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so &
             x86_pid=$!
-            CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so . &
+            env CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
+              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so &
             arm_pid=$!
             # 两个都要等：先失败的那个决定结果，但不能让另一个变成孤儿进程
             # 在后台继续吃 CPU。
