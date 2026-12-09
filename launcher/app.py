@@ -832,8 +832,16 @@ def _image_fill(work, start, stop):
         if not data or len(data) < 4096:
             continue
         try:
-            with open(path, "wb") as handle:
+            # 'x' 是 O_EXCL：文件已存在就抛 FileExistsError，不会覆盖。
+            #
+            # 编号是按现有张数推出来的，而目录里的编号可能有空洞——删过几张、
+            # 或者上一次抓取中途退出都会留下空洞。用覆盖写的话，一个空洞就会
+            # 把一张已经下好的图重下一遍：白花流量，而且那张图的 mtime 会跳，
+            # 看起来像刚生成的东西。
+            with open(path, "xb") as handle:
                 handle.write(data)
+        except FileExistsError:
+            continue
         except OSError:
             break
         got += 1

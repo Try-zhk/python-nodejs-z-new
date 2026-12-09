@@ -120,14 +120,17 @@ FALLBACK = ("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "</section></main></body></html>")
 
 
+# 缩略图的进程内锁。
+#
+# 模块加载时就建好，而不是第一次用时懒建：懒建的那一版在 try/except
+# NameError 里创建，两个线程同时第一次进来会各自建一把，然后各自认为
+# 自己拿到了锁——保护等于没有。
+_LOCK = threading.Lock()
+
+
 def thumb_lock():
     """缩略图目录的并发保护，进程内只要一把。"""
-    global _LOCK
-    try:
-        return _LOCK
-    except NameError:
-        _LOCK = threading.Lock()
-        return _LOCK
+    return _LOCK
 
 
 def image_names():
@@ -161,7 +164,9 @@ def make_thumb(name):
     if Image is None:
         return None
     source = IMAGES / name
-    target = THUMBS / (name + ".jpg")
+    # 缩略图统一叫 <原名去扩展>.jpg。直接拼 name + ".jpg" 会得到
+    # img_0001.jpg.jpg——能用，但一眼就能看出是拼出来的。
+    target = THUMBS / (os.path.splitext(name)[0] + ".jpg")
     try:
         if target.stat().st_mtime_ns >= source.stat().st_mtime_ns:
             return target
