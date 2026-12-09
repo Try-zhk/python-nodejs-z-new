@@ -63,12 +63,23 @@ TUNNEL_SECRET = ""
 PUBLIC_HOST = ""
 OFFLINE_MODE = ""
 
+# 排错用的两个开关，默认关着。
+#
+#   DEBUG_LOG  = "1"  试加载失败时把子进程的 stderr 放出来，能看到 Go 打的
+#                      SIGILL 现场（PC、寄存器）。关着的时候控制台什么都不多。
+#   CPU_COMPAT = "0"  不再关 Go 的 CPU 快路径。默认是关的（也就是会关快路径），
+#                      只有在想确认"是不是这个开关让隧道变慢了"时才用它。
+DEBUG_LOG = ""
+CPU_COMPAT = ""
+
 # 上面那些名字，按顺序生效。环境里已经有的值不动。
 _SETTINGS_DEFAULTS = (
     ("TUNNEL_ENABLE", TUNNEL_ENABLE),
     ("TUNNEL_SECRET", TUNNEL_SECRET),
     ("PUBLIC_HOST", PUBLIC_HOST),
     ("OFFLINE_MODE", OFFLINE_MODE),
+    ("DEBUG_LOG", DEBUG_LOG),
+    ("CPU_COMPAT", CPU_COMPAT),
 )
 
 
