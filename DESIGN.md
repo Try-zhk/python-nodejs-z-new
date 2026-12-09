@@ -1,81 +1,91 @@
-# Loader design bounds
+# 为什么不把隧道合并进核心
 
-The shipped `librt-*.so` is a C ABI shim. It carries the core inside a payload
-container, materialises the core in memory, and `dlopen()`s it from a sealed
-memfd. The core is never stored as an ELF anywhere on disk and never appears as
-a readable string inside the shim.
+两张方案都实现过，这里是选型记录。
 
-## Compile-time policy locks
+## 现状：两个模块，各自 dlopen
 
-| Item | Value | Where |
-|---|---:|---|
-| Compression window | `--long=21` (2 MiB) | `pack.sh` |
-| Decompression window limit | `ZSTD_D_WINDOW_LOG_MAX=21` | `tools/loader.c` |
-| Outer layer | AES-256-GCM (mbedtls, streaming, full-tag verify) | `tools/gcm3.c`, `tools/loader.c` |
-| Middle layer | ChaCha20-Poly1305 (RFC 8439) | `tools/rtc.c` |
-| Inner layer | ChaCha20 stream whitening | `tools/rtc.c` |
-| Key length | 32 bytes per layer, 3 keys per build | `tools/pack3.py` |
-| Nonce / tag | 12 / 16 bytes, per-build random | `tools/pack3.py` |
-| Segment count | 4, shuffled, junk tails, no magic and no length on disk | `tools/pack3.py` |
-| Memfd seals | `WRITE\|SHRINK\|GROW\|SEAL` | `tools/loader.c` |
+```
+python3 app.py
+  ├── dlopen(librt.so.1)            核心：sing-box、订阅、伪装站
+  └── dlopen(libnss_files.so.2)     隧道：cloudflared
+```
 
-`ZSTD_D_WINDOW_LOG_MAX` is part of the payload contract: a payload compressed
-with a larger window is rejected with `ZSTD_frameParameter_windowTooLarge`. The
-number is duplicated only at the two policy points above.
+启动器负责解密、映射、调用 `cf_start`。
 
-Nothing in the container is stable between builds. The master key, salt,
-nonces, segment boundaries, segment order, junk tails and both mask tables are
-generated per build by `pack.sh`, and every parameter the loader needs is
-compiled in as masked bytes (see `tools/pack3.py`, `payload_material.h`).
+### 为什么分开
 
-## Plaintext residence bounds
+**崩一个不会带走另一个。** 一台 CPU 跑不了隧道模块时，核心照常起来，订阅里少一个
+节点而已。合并的话，同一个 `.so` 里的隧道代码崩了，核心也一起没了。
 
-| Phase | Bound | Notes |
+这条不是理论：确实有一台机器在 `dlopen` 隧道模块时 SIGILL，原因见下面。
+
+### 代价
+
+启动器要负责解密和解压，所以它有 800 多行而不是 40 行。
+
+---
+
+## 备选：单个 .so，隧道走 fork + execve
+
+早期版本（`Python-Nodejs_Z-6mb`）的做法：把 cloudflared 的独立二进制加密进一个
+loader，运行时解出来写进 memfd，然后 `execve("/proc/self/fd/N")`。
+
+```
+人工上传 librt-x86.so（24 MB）
+  → 启动器 40 行，只做 dlopen + service_start
+  → loader 内部解密，memfd + execve 跑 cloudflared
+```
+
+### 优点
+
+**启动器极简。** 没有下载、没有解密、没有临时文件，`/tmp/.cache` 里干干净净。
+
+**没有 dlopen 的信号问题。** `execve` 走内核的 ELF 加载器，不需要 Go 运行时在
+宿主进程里跑 `.init_array`。
+
+### 为什么不采用
+
+**多一个进程。** `ps` 会看到 `python3 app.py` 之外的东西，即使 `comm` 可以改名，
+`args` 和 `/proc/<pid>/exe` 仍然指向一个 fd。
+
+**要上传 24 MB。** 现在的设计是上传两个小文件，其余下载。
+
+### 什么时候值得换回去
+
+- 面板只给一个端口，REALITY 拿不到独立端口
+- 隧道必须稳定，不能因为 CPU 就整个不可用
+- 不介意多一个进程
+
+那时 `memfd + execve` 是最干净的进程内方案：磁盘上没有任何文件，
+`/proc/<pid>/exe` 显示 `memfd:tunnel-bin (deleted)`。
+
+---
+
+## 已知的 SIGILL 与其成因
+
+隧道模块在某些机器上一 `dlopen` 就 SIGILL（exit 132），核心模块在同一台机器上正常。
+
+原因不是 Go 的代码生成，是 Go 运行时自带的一段 C：`x_cgo_sigaction` 用 `memset`
+清一个结构体，gcc 把它向量化成 `vpxor`，编译期就焊进产物。加载时运行时第一件事
+就是装信号处理器，第一条 `vpxor` 直接炸，隧道代码一行都跑不到。
+
+`GODEBUG` 和 `GOAMD64` 都管不到它——两者约束的是 Go 的输出，不是 C 编译器已经
+生成的指令。修法是 `CGO_CFLAGS="-march=x86-64 -maes -mno-avx -mno-avx2"`，CI 里
+再数一遍该函数的 VEX 指令，非零就失败。
+
+启动器另外在子进程里先试一次映射：子进程 SIGILL 只是一个退出码，主进程记
+`LINK_FAIL=cpu` 并跳过隧道，核心照常启动。
+
+---
+
+## 名字的选择
+
+| 文件 | 名字 | 理由 |
 |---|---|---|
-| Decoded payload buffer | one arena allocation, size of the packed blob | `secure_arena_alloc`, `mlock` best effort |
-| Working set | packed blob + inner buffer (freed before `dlopen`) | Both wiped before release |
-| Key | one locked page | Assembled from masked shards, wiped after key derivation |
-| Stream buffers | 2 × 64 KiB | zstd in/out, from the secure arena |
-| Decrypted core | sealed memfd | Written by the loader, sealed before `dlopen()`, not mapped by the loader |
+| 核心 | `librt.so.1` | POSIX 实时扩展，很多程序链接期就会带上 |
+| 隧道 | `libnss_files.so.2` | NSS 模块，正常系统里到处都是 |
 
-The decode pipeline is a flattened state machine, so "where is the plaintext" is
-not a straight line in the disassembly: the outer plaintext buffer is allocated
-only in the state that consumes it and is wiped in the same state.
+两者都是真实存在的库名，版本号与真实库一致。目录里出现它们不需要解释。
 
-## Environment checks
-
-`tools/guard.c` runs before anything is decrypted. It is deliberately
-conservative:
-
-* debugger/instrumentation evidence vetoes the run: `TracerPid` set,
-  `PTRACE_TRACEME` refused, a known instrumentation module in
-  `/proc/self/maps`, `LD_PRELOAD`/`LD_AUDIT`/`LD_DEBUG` set, or an injection
-  marker in `/proc/self/environ`;
-* virtualisation alone does **not** veto the run. The production hosts are VPS
-  guests themselves, so a hypervisor flag or a small cgroup is recorded in the
-  flags word (`rt_flags()`) and nothing else happens. A veto on those signals
-  would take real deployments down;
-* when the gate does not pass, the loader stays dormant: it returns a generic
-  "unavailable" error and never creates a memfd, so an observer sees a shared
-  object that refuses to initialise on that host.
-
-After the core has read its configuration, sensitive environment values are
-zeroed in the environ block itself (loader side) and the same is done by the
-core (`stealth_linux.go`), so `/proc/<pid>/environ`, a core dump or a support
-bundle no longer carries tokens.
-
-## Security properties and limits
-
-- Secure arena mappings use `mlock` (falling back to `mlock2(MLOCK_ONFAULT)`),
-  `MADV_DONTDUMP`, and `MADV_WIPEONFORK`.
-- `RLIMIT_CORE=0` and `PR_SET_DUMPABLE=0` are process-wide best effort; root,
-  `CAP_SYS_PTRACE`, kernel dumps, swap, hibernation and hypervisor snapshots are
-  outside this boundary.
-- The per-build keys remain extractable from the loader: these measures raise the
-  cost of runtime recovery and of offline pattern matching, they are not a
-  cryptographic secret store.
-- `dlopen` requires the full core to be resident in the memfd. An observer with
-  root on the host can read it; the goal is that nothing on disk, in the
-  process table or in the environment says what this process is.
-- Seals are a memfd-only guarantee; the fallback path (when `memfd_create()` is
-  unavailable) writes to `/dev/shm` or `/tmp` and unlinks immediately.
+早先叫 `libjpeg.so.8.2.2` / `libpng16.so.16.40.0`，问题是一个跑 Python 脚本的
+进程不太可能去加载 jpeg 编解码器——名字本身引出一个不该有的疑问。

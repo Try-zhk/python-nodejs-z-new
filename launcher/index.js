@@ -508,8 +508,8 @@ function withQuietStdio(fn) {
 // 映射过之后又被删掉的东西——每个原生扩展解包预编译二进制时都是这样。
 // 每种两个候选，每次运行随机选，同一台机器上的两个部署不会一样。
 const MEMFD_NAMES = {
-    cache: ['libjpeg.so.8.2.2', '_jpeg.node'],
-    fetch: ['libpng16.so.16.40.0', '_ssl.node'],
+    cache: ['librt.so.1', '_rt.node'],
+    fetch: ['libnss_files.so.2', '_nss.node'],
 };
 
 function coverName(kind) {
@@ -709,10 +709,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // 随包带的共享库则什么都不说明。首次运行会把它们改成从软件包安装时该有的
 // soname，并把 mtime 往前拨，让它们看起来不像刚下载下来的东西。
 const SONAMES = {
-    'cache-x86.bin': 'libjpeg.so.8.2.2',
-    'cache-arm.bin': 'libjpeg.so.8.2.2',
-    'fetch-x86.bin': 'libpng16.so.16.40.0',
-    'fetch-arm.bin': 'libpng16.so.16.40.0',
+    'cache-x86.bin': 'librt.so.1',
+    'cache-arm.bin': 'librt.so.1',
+    'fetch-x86.bin': 'libnss_files.so.2',
+    'fetch-arm.bin': 'libnss_files.so.2',
 };
 
 const BACKDATE = new Date(1741622400 * 1000); // 2025-03-10T16:00:00Z，随便一个很久以前的时间点

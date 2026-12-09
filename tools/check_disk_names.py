@@ -51,7 +51,7 @@ def main():
 
             path = app.adopt("cache-x86.bin")
             check("renamed to the soname",
-                  os.path.basename(path) == "libjpeg.so.8.2.2",
+                  os.path.basename(path) == "librt.so.1",
                   os.path.basename(path))
             check("old name is gone", not os.path.exists(legacy), "")
             check("new name exists", os.path.isfile(path), "")
@@ -70,7 +70,7 @@ def main():
                 fh.write(b"\x00" * 64)
             path = app.adopt("fetch-x86.bin")
             check("fetch renamed to libpng",
-                  os.path.basename(path) == "libpng16.so.16.40.0",
+                  os.path.basename(path) == "libnss_files.so.2",
                   os.path.basename(path))
 
             # A name that is not in the map is passed through untouched.
@@ -82,12 +82,12 @@ def main():
 
         # Nothing on disk yet: adopt returns the future path, and does not
         # invent the file. A fresh directory, because the one above already
-        # holds libjpeg.so.8.2.2 from the rename.
+        # holds librt.so.1 from the rename.
         with tempfile.TemporaryDirectory() as empty:
             os.environ["WORK_DIR"] = empty
             missing = app.adopt("cache-arm.bin")
             check("absent file returns its future path",
-                  os.path.basename(missing) == "libjpeg.so.8.2.2"
+                  os.path.basename(missing) == "librt.so.1"
                   and not os.path.exists(missing), "")
 
         # A read-only directory must not stop the service: adopt falls back to

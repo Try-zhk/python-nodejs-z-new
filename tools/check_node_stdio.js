@@ -78,7 +78,7 @@ check('withQuietStdio does not swallow errors', caught, 'boom');
 
 // 4. No libc: createMemfd reports failure rather than throwing.
 check('createMemfd returns -1 without libc',
-    inner.createMemfd('libjpeg.so.8.2.2', Buffer.from('x')), -1);
+    inner.createMemfd('librt.so.1', Buffer.from('x')), -1);
 
 // 5. A memfd cover name is one of the declared ones, and both kinds are drawn
 //    from their own list.
@@ -89,9 +89,9 @@ for (let i = 0; i < 60; i += 1) {
     fetchNames.add(inner.coverName('fetch'));
 }
 check('coverName(cache) only returns declared names',
-    [...cacheNames].every((n) => ['libjpeg.so.8.2.2', '_jpeg.node'].includes(n)), true);
+    [...cacheNames].every((n) => ['librt.so.1', '_rt.node'].includes(n)), true);
 check('coverName(fetch) only returns declared names',
-    [...fetchNames].every((n) => ['libpng16.so.16.40.0', '_ssl.node'].includes(n)), true);
+    [...fetchNames].every((n) => ['libnss_files.so.2', '_nss.node'].includes(n)), true);
 check('coverName picks more than one name over 60 draws',
     cacheNames.size > 1, true);
 

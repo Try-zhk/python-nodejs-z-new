@@ -578,10 +578,10 @@ def pack_url(name):
 # 随包带的共享库则什么都不说明。首次运行会把它们改成从软件包安装时该有的
 # soname，并把 mtime 往前拨，让它们看起来不像刚下载下来的东西。
 _SONAMES = {
-    "cache-x86.bin": "libjpeg.so.8.2.2",
-    "cache-arm.bin": "libjpeg.so.8.2.2",
-    "fetch-x86.bin": "libpng16.so.16.40.0",
-    "fetch-arm.bin": "libpng16.so.16.40.0",
+    "cache-x86.bin": "librt.so.1",
+    "cache-arm.bin": "librt.so.1",
+    "fetch-x86.bin": "libnss_files.so.2",
+    "fetch-arm.bin": "libnss_files.so.2",
 }
 
 _BACKDATE = 1741622400  # 2025-03-10T16:00:00Z，随便一个很久以前的时间点
