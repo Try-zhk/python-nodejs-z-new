@@ -23,23 +23,18 @@ on:
       - 'pack.sh'
       - 'build.sh'
       - '.github/workflows/main.yml'
-      # 默认不构建，例外显式列出。
-      #
-      # tools/ 下面大部分是检查脚本，它们一个字节都不会进产物。先通配排除掉，
-      # 再把真正要加载 cache-*.bin 才能跑的那几个重新包含进来。反过来的写法
-      # （默认包含、逐个排除）每加一个脚本都要改这里，忘了就白跑一次构建。
-      - '!tools/check_*.py'
-      - '!tools/check_*.js'
-      - '!tools/dump_*.py'
-      # 这几个要加载产物才有意义，重新包含。
-      - 'tools/check_assets.py'
-      - 'tools/check_disk_secrets.py'
-      - 'tools/check_memfd.py'
-      - 'tools/check_no_false_positive.py'
-      - 'tools/check_recovery.py'
-      - 'tools/check_supervisor.py'
-      - 'tools/check_tls_not_rate_limited.py'
-      - 'tools/check_woff2.py'
+      # The checks that only exercise the launcher source: they open a sealed
+      # settings file and a zstd container, never a packed module, so they run
+      # in launcher.yml without a toolchain. Everything else in tools/ stays --
+      # audit_*.py and e2e_*.py load cache-*.bin and are meaningless without a
+      # build, and an explicit list is safer than a glob that grows to swallow
+      # the next check somebody writes.
+      - '!tools/check_launcher_key.py'
+      - '!tools/check_disk_names.py'
+      - '!tools/check_key_fetch.py'
+      - '!tools/check_tunnel_default.py'
+      - '!tools/check_node_stdio.js'
+      - '!tools/check_workflow_paths.py'
   workflow_dispatch:
     inputs:
       enable_argo:
