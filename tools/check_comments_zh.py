@@ -14,7 +14,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Lines that are code, not prose. A trailing comment is checked separately.
-SKIP = re.compile(r'^\s*(#!|# -\*-)')
+# 工具指令不算注释：它们必须保持原样，改了就不生效。
+SKIP = re.compile(
+    r'^\s*(#!|# -\*-|//\s*eslint-|//\s*istanbul|//\s*@ts-|'
+    r'//\s*nolint|//\s*noqa)')
 CJK = re.compile(r'[\u4e00-\u9fff]')
 WORD = re.compile(r'[A-Za-z]{3,}')
 
@@ -81,6 +84,9 @@ def scan_js(path):
     in_block = False
     for n, line in enumerate(io.open(path, encoding='utf-8'), 1):
         stripped = line.strip()
+        # 工具指令必须原样保留，不算注释。
+        if SKIP.match(line):
+            continue
         if in_block:
             if '*/' in stripped:
                 in_block = False

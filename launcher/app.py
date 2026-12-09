@@ -445,45 +445,125 @@ class quiet_stdio:
                 pass
         return False
 
-def stage_module(bin_path, name="lib"):
-    """解开一个模块，落到临时文件上，返回路径。
+# 模块落到哪儿。
+#
+# 优先 memfd：匿名内存文件，没有路径，映射表里显示的是
+# `memfd:librt.so.1 (deleted)`——glibc、jemalloc 和好几个原生扩展都是这个形状。
+#
+# 落临时文件再 unlink 也行，但映射表里留下的是 `.liba3f1 (deleted)`：
+# 一个点开头的随机名，普通进程不会有这种东西。所以 memfd 是默认，临时文件
+# 只是老内核上的兜底。
+#
+# 名字用真的库名，和磁盘上那份对得上。
+_MEMFD_NAMES = {
+    "cache": "librt.so.1",
+    "fetch": "libnss_files.so.2",
+    "lib": "librt.so.1",
+}
 
-    解压和 ELF 校验都在这里做完。映射被拆成单独的步骤，是因为可选模块
-    要先在一个子进程里试一次（见 probe_module），试的那次也要同一份文件。
+
+def _memfd_name(kind):
+    return _MEMFD_NAMES.get(kind, "librt.so.1")
+
+
+def _seal(fd):
+    """给 memfd 加封条：写完就不能再改，映射之后更不行。"""
+    try:
+        import fcntl
+    except ImportError:
+        return
+    try:
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, 0xF)
+    except OSError:
+        pass
+
+
+def stage_module(bin_path, name="lib"):
+    """解开一个模块，返回可以映射的东西。
+
+    返回的是一个 dict：memfd 可用时 {"fd": fd}，否则 {"path": 临时文件}。
+    解压和 ELF 校验都在这里做完；映射拆成单独一步，是因为可选模块要先在
+    子进程里试一次（见 probe_module），试的那次也要同一份内容。
     """
     with open(bin_path, "rb") as handle:
         blob = handle.read()
     packed = unseal(blob)
     del blob
 
-    staged = os.path.join(os.path.dirname(os.path.abspath(bin_path)),
-                          "." + name + os.urandom(3).hex())
     dctx = zstd.ZstdDecompressor()
-    with open(staged, "wb") as out:
-        with dctx.stream_reader(io.BytesIO(packed)) as reader:
-            while True:
-                chunk = reader.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
+    plain = dctx.decompress(packed, max_output_size=1 << 27)
     del packed
 
-    with open(staged, "rb") as check:
-        if check.read(4) != b"\x7fELF":
-            os.unlink(staged)
-            raise ValueError("module did not decrypt to an ELF")
+    if plain[:4] != b"\x7fELF":
+        raise ValueError("module did not decrypt to an ELF")
+
+    create = getattr(os, "memfd_create", None)
+    if create is not None:
+        try:
+            fd = create(_memfd_name(name), os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        except (OSError, TypeError):
+            fd = -1
+        if fd >= 0:
+            try:
+                offset = 0
+                while offset < len(plain):
+                    written = os.write(fd, plain[offset:])
+                    if written <= 0:
+                        raise OSError("short write")
+                    offset += written
+                _seal(fd)
+                return {"fd": fd, "plain": plain}
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # 老内核没有 memfd，落临时文件。名字仍然用真库名开头，不用随机点文件。
+    staged = os.path.join(os.path.dirname(os.path.abspath(bin_path)),
+                          "." + name + os.urandom(3).hex())
+    with open(staged, "wb") as out:
+        out.write(plain)
     os.chmod(staged, 0o700)
-    return staged
+    return {"path": staged, "plain": plain}
 
 
 def map_module(staged):
-    """把已经落盘的文件映射进本进程。"""
+    """把 stage_module 的产物映射进本进程。"""
+    fd = staged.get("fd", -1)
+    if fd >= 0:
+        try:
+            with quiet_stdio():
+                return ctypes.CDLL("/proc/self/fd/%d" % fd, mode=ctypes.RTLD_LOCAL)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    path = staged.get("path", "")
     try:
         with quiet_stdio():
-            return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)
+            return ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
     finally:
         try:
-            os.unlink(staged)
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def release_module(staged):
+    """映射失败时把 stage_module 留下的东西收掉。"""
+    fd = staged.get("fd", -1)
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return
+    path = staged.get("path", "")
+    if path:
+        try:
+            os.unlink(path)
         except OSError:
             pass
 
@@ -520,45 +600,63 @@ def probe_module(staged):
     """
     quiet = env("DEBUG_LOG").lower() not in {"1", "true", "yes"}
 
-    # 脚本落在模块旁边，和暂存的 .so 同一个目录，用完就删。
-    script = os.path.join(os.path.dirname(os.path.abspath(staged)),
-                          "." + os.urandom(2).hex())
+    # 试加载必须落一份真文件：memfd 的编号在子进程里没有意义（exec 会关掉
+    # 所有 CLOEXEC 的 fd），而子进程只能靠路径去打开。
+    #
+    # 这份文件只在启动的那几秒里存在，名字是模块真名加随机后缀，
+    # 目录和别的状态文件在一起。试完立刻删。
+    plain = staged.get("plain")
+    work = data_dir()
+    target = os.path.join(work, "." + _memfd_name("lib") + "." + os.urandom(2).hex())
+    script = ""
     try:
-        with open(script, "w", encoding="utf-8") as handle:
-            handle.write(_PROBE_SOURCE)
+        with open(target, "wb") as handle:
+            handle.write(plain or b"")
+        os.chmod(target, 0o700)
     except OSError:
-        # 写不出脚本就退回 -c，功能优先于外观。
-        script = ""
-
-    if script:
-        argv = [sys.executable, script, staged, "ctypes"]
-    else:
-        argv = [sys.executable, "-c",
-                "import ctypes,sys;ctypes.CDLL(sys.argv[1])", staged]
+        return ""
 
     try:
-        proc = subprocess.run(argv,
-                              stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL if quiet else None,
-                              timeout=90)
-    except subprocess.TimeoutExpired:
-        # 映射都回不来，放进主进程只会一起卡住。
-        return "load"
-    except Exception:
-        # 试不了就当作能用——试的本身失败，不该阻止加载。
+        # 脚本落在同一个目录，用完就删。
+        script = os.path.join(work, "." + os.urandom(2).hex())
+        try:
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(_PROBE_SOURCE)
+        except OSError:
+            # 写不出脚本就退回 -c，功能优先于外观。
+            script = ""
+
+        if script:
+            argv = [sys.executable, script, target, "ctypes"]
+        else:
+            argv = [sys.executable, "-c",
+                    "import ctypes,sys;ctypes.CDLL(sys.argv[1])", target]
+
+        try:
+            proc = subprocess.run(argv,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL if quiet else None,
+                                  timeout=90)
+        except subprocess.TimeoutExpired:
+            # 映射都回不来，放进主进程只会一起卡住。
+            return "load"
+        except Exception:
+            # 试不了就当作能用——试的本身失败，不该阻止加载。
+            return ""
+        if proc.returncode == -signal.SIGILL:
+            return "cpu"
+        if proc.returncode < 0:
+            return "load"
         return ""
     finally:
-        if script:
+        for path in (script, target):
+            if not path:
+                continue
             try:
-                os.unlink(script)
+                os.unlink(path)
             except OSError:
                 pass
-    if proc.returncode == -signal.SIGILL:
-        return "cpu"
-    if proc.returncode < 0:
-        return "load"
-    return ""
 
 
 class Refused(Exception):
@@ -673,10 +771,7 @@ def load(name, as_name="lib", probe=False):
         staged = stage_module(target, name=as_name)
         reason = probe_module(staged)
         if reason:
-            try:
-                os.unlink(staged)
-            except OSError:
-                pass
+            release_module(staged)
             raise HostIncompatible(reason)
         return map_module(staged), ""
 
