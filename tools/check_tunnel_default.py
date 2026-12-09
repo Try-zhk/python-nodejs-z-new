@@ -64,9 +64,10 @@ CASES = [
     ("env beats file (off)", {"enable": "1"}, {"TUNNEL_ENABLE": "0"}, False, True),
     ("env beats file (on)", {}, {"TUNNEL_ENABLE": "1"}, True, False),
     ("env secret beats empty file", {}, {"TUNNEL_SECRET": "tok"}, True, False),
-    ("LINK_MODE=off skips the fetch",
-     {"enable": "1"}, {"LINK_MODE": "off"}, True, True),
-    ("LINK_MODE=on forces the fetch", {}, {"LINK_MODE": "on"}, False, False),
+    # LINK_MODE 已经删掉了。它还留在环境里的时候必须完全不起作用：
+    # 设成 off 也不能压掉 TUNNEL_ENABLE=1，否则一个老部署升级后隧道会莫名消失。
+    ("LINK_MODE=off 被忽略", {"enable": "1"}, {"LINK_MODE": "off"}, True, False),
+    ("LINK_MODE=on 被忽略", {}, {"LINK_MODE": "on"}, False, True),
 ]
 
 

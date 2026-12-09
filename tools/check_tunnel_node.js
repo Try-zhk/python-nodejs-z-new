@@ -60,9 +60,11 @@ const CASES = [
     ['ARGO_DOMAIN set', { ARGO_DOMAIN: 'a.example' }, true, false],
     ['OFFLINE_MODE wins over enable',
         { OFFLINE_MODE: 'true', TUNNEL_ENABLE: '1' }, false, true],
-    ['LINK_MODE=off skips the fetch',
-        { LINK_MODE: 'off', TUNNEL_ENABLE: '1' }, true, true],
-    ['LINK_MODE=on forces the fetch', { LINK_MODE: 'on' }, false, false],
+    // LINK_MODE 已经删掉了。它还留在环境里的时候必须完全不起作用：
+    // 设成 off 也不能压掉 TUNNEL_ENABLE=1，否则一个老部署升级后隧道会莫名消失。
+    ['LINK_MODE=off 被忽略',
+        { LINK_MODE: 'off', TUNNEL_ENABLE: '1' }, true, false],
+    ['LINK_MODE=on 被忽略', { LINK_MODE: 'on' }, false, true],
 ];
 
 for (const [label, env, wantTunnel, wantNoEgress] of CASES) {

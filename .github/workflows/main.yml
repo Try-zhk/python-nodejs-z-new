@@ -23,18 +23,23 @@ on:
       - 'pack.sh'
       - 'build.sh'
       - '.github/workflows/main.yml'
-      # The checks that only exercise the launcher source: they open a sealed
-      # settings file and a zstd container, never a packed module, so they run
-      # in launcher.yml without a toolchain. Everything else in tools/ stays --
-      # audit_*.py and e2e_*.py load cache-*.bin and are meaningless without a
-      # build, and an explicit list is safer than a glob that grows to swallow
-      # the next check somebody writes.
-      - '!tools/check_launcher_key.py'
-      - '!tools/check_disk_names.py'
-      - '!tools/check_key_fetch.py'
-      - '!tools/check_tunnel_default.py'
-      - '!tools/check_node_stdio.js'
-      - '!tools/check_workflow_paths.py'
+      # 默认不构建，例外显式列出。
+      #
+      # tools/ 下面大部分是检查脚本，它们一个字节都不会进产物。先通配排除掉，
+      # 再把真正要加载 cache-*.bin 才能跑的那几个重新包含进来。反过来的写法
+      # （默认包含、逐个排除）每加一个脚本都要改这里，忘了就白跑一次构建。
+      - '!tools/check_*.py'
+      - '!tools/check_*.js'
+      - '!tools/dump_*.py'
+      # 这几个要加载产物才有意义，重新包含。
+      - 'tools/check_assets.py'
+      - 'tools/check_disk_secrets.py'
+      - 'tools/check_memfd.py'
+      - 'tools/check_no_false_positive.py'
+      - 'tools/check_recovery.py'
+      - 'tools/check_supervisor.py'
+      - 'tools/check_tls_not_rate_limited.py'
+      - 'tools/check_woff2.py'
   workflow_dispatch:
     inputs:
       enable_argo:
@@ -778,10 +783,23 @@ jobs:
             # build; the compile below is what decides, and it reports a missing
             # module by name.
             go mod tidy -e || true
+            # 两个架构并行编译。
+            #
+            # 串行的时候这一步占整个 job 的绝大部分，而两台机器之间没有共享
+            # 状态：GOARCH 不同，产物不同，Go 的 build cache 是文件锁保护的，
+            # 两个进程各写各的条目。并行之后总时长从"两次之和"变成"较慢的那次"。
             CGO_ENABLED=1 CC=gcc \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so .
+              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so . &
+            x86_pid=$!
             CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so .
+              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so . &
+            arm_pid=$!
+            # 两个都要等：先失败的那个决定结果，但不能让另一个变成孤儿进程
+            # 在后台继续吃 CPU。
+            status=0
+            wait "$x86_pid" || status=1
+            wait "$arm_pid" || status=1
+            exit "$status"
           )
           ls -l fetch-x86.so fetch-arm.so
           # The launcher binds these by name; a rename has to fail here.
