@@ -23,10 +23,18 @@ def has_cjk(text):
     return bool(CJK.search(text))
 
 
+# 这些形状说明一个三引号字符串里装的是代码，不是文档。
+CODE_LINE = re.compile(
+    r"(^|\s)(import\s|from\s+\w+\s+import|def\s|class\s|return\s|"
+    r"except|try:|with\s|assert\s|\w+\s*=\s|\w+\.\w+\()")
+
+
 def scan_python(path):
     out = []
     in_doc = False
     quote = ''
+    guard = []
+    doc_body = []
     for n, line in enumerate(io.open(path, encoding='utf-8'), 1):
         stripped = line.strip()
         if SKIP.match(line):
@@ -35,21 +43,31 @@ def scan_python(path):
         if in_doc:
             if quote in stripped:
                 in_doc = False
+                # 整块里只要有一行像代码，它就是数据而不是文档：
+                # 一个装着 Python 源码的字符串既不是注释也不是 docstring，
+                # 翻译它会改掉程序行为。探测脚本正是这种情形。
+                if not any(CODE_LINE.search(g) for g in guard):
+                    for ln, text in doc_body:
+                        if WORD.search(text) and not has_cjk(text):
+                            out.append((ln, text))
+                guard = []
+                doc_body = []
                 continue
-            if WORD.search(stripped) and not has_cjk(stripped):
-                out.append((n, stripped))
+            doc_body.append((n, stripped))
+            guard.append(stripped)
             continue
         m = re.search(r'("""|\'\'\')', stripped)
         if m:
             rest = stripped[m.end():]
             if m.group(1) in rest:
-                if WORD.search(rest) and not has_cjk(rest):
-                    out.append((n, stripped))
+                if not CODE_LINE.search(rest):
+                    if WORD.search(rest) and not has_cjk(rest):
+                        out.append((n, stripped))
                 continue
             in_doc = True
             quote = m.group(1)
-            if WORD.search(rest) and not has_cjk(rest):
-                out.append((n, stripped))
+            guard = [rest] if rest.strip() else []
+            doc_body = [(n, rest)] if rest.strip() else []
             continue
         if stripped.startswith('#'):
             body = stripped.lstrip('#').strip()

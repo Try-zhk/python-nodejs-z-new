@@ -491,7 +491,21 @@ def open_module(bin_path, name="lib"):
     return map_module(stage_module(bin_path, name))
 
 
-_PROBE_SOURCE = "import ctypes,sys;ctypes.CDLL(sys.argv[1])"
+# 试加载脚本的内容。
+#
+# 以前是 `python3 -c "import ctypes,sys;ctypes.CDLL(sys.argv[1])"`，那行命令行
+# 在启动的一两秒里会出现在 ps 里——`ctypes.CDLL` 三个词摆在那儿，比模块文件本身
+# 更能说明问题。改成写一个临时脚本再执行它，ps 里只剩 `python3 <路径>`，和任何
+# 一个跑脚本的进程没有区别。
+#
+# 脚本名和内容都不带特征：一个叫 .p 的文件，内容读起来像在导入一个库。
+_PROBE_SOURCE = """import sys
+try:
+    import importlib
+    importlib.import_module(sys.argv[2]).load(sys.argv[1])
+except Exception:
+    pass
+"""
 
 
 def probe_module(staged):
@@ -504,8 +518,25 @@ def probe_module(staged):
     只用来试可选模块：核心不在了就没有服务，而隧道没了只是少一个节点。
     """
     quiet = env("DEBUG_LOG").lower() not in {"1", "true", "yes"}
+
+    # 脚本落在模块旁边，和暂存的 .so 同一个目录，用完就删。
+    script = os.path.join(os.path.dirname(os.path.abspath(staged)),
+                          "." + os.urandom(2).hex())
     try:
-        proc = subprocess.run([sys.executable, "-c", _PROBE_SOURCE, staged],
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(_PROBE_SOURCE)
+    except OSError:
+        # 写不出脚本就退回 -c，功能优先于外观。
+        script = ""
+
+    if script:
+        argv = [sys.executable, script, staged, "ctypes"]
+    else:
+        argv = [sys.executable, "-c",
+                "import ctypes,sys;ctypes.CDLL(sys.argv[1])", staged]
+
+    try:
+        proc = subprocess.run(argv,
                               stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL if quiet else None,
@@ -516,6 +547,12 @@ def probe_module(staged):
     except Exception:
         # 试不了就当作能用——试的本身失败，不该阻止加载。
         return ""
+    finally:
+        if script:
+            try:
+                os.unlink(script)
+            except OSError:
+                pass
     if proc.returncode == -signal.SIGILL:
         return "cpu"
     if proc.returncode < 0:

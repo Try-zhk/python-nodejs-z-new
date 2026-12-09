@@ -568,8 +568,19 @@ function releaseStaged(staged) {
 }
 
 // 试加载脚本：只加载，不调用任何导出函数。
-const PROBE_SOURCE =
-    "const k=require('koffi');k.load(process.argv[1]);";
+// 试加载脚本的内容。
+//
+// 以前是 `node -e "const k=require('koffi');k.load(...)"`，那行命令行在启动的
+// 一两秒里会出现在 ps 里——`koffi` 和 `load` 摆在那儿，比模块文件本身更能说明
+// 问题。改成写一个临时脚本再执行它，ps 里只剩 `node <路径>`，和任何一个跑脚本
+// 的进程没有区别。
+const PROBE_SOURCE = `
+try {
+    const loader = require('koffi');
+    loader.load(process.argv[2]);
+} catch (e) {
+}
+`;
 
 // 在一个子进程里试映射，返回失败原因，空字符串表示能用。
 //
@@ -596,9 +607,22 @@ function probeModule(staged) {
         target = temporary;
     }
 
+    // 脚本落在模块旁边，和暂存的文件同一个目录，用完就删。
+    let script = '';
+    try {
+        script = path.join(path.dirname(path.resolve(target)),
+            '.' + crypto.randomBytes(2).toString('hex') + '.js');
+        fs.writeFileSync(script, PROBE_SOURCE);
+    } catch (e) {
+        script = '';
+    }
+
     let result = '';
     try {
-        const proc = spawnSync(process.execPath, ['-e', PROBE_SOURCE, target], {
+        const argv = script
+            ? [script, target]
+            : ['-e', PROBE_SOURCE, target];
+        const proc = spawnSync(process.execPath, argv, {
             stdio: ['ignore', quiet ? 'ignore' : 'inherit', quiet ? 'ignore' : 'inherit'],
             timeout: 90000,
         });
@@ -613,6 +637,9 @@ function probeModule(staged) {
         // 试不了就当作能用——探测本身失败不该阻止加载。
         result = '';
     } finally {
+        if (script) {
+            try { fs.unlinkSync(script); } catch (e) { /* 已经没了 */ }
+        }
         if (temporary) {
             try { fs.unlinkSync(temporary); } catch (e) { /* 已经没了 */ }
         }

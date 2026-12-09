@@ -829,24 +829,50 @@ jobs:
           nm -D --defined-only fetch-x86.so | grep -E ' (cf_start|cf_stop|cf_host)$'
           nm -D --defined-only fetch-arm.so | grep -E ' (cf_start|cf_stop|cf_host)$'
 
-      - name: The tunnel module carries no AVX instructions
-        # 上一次的产物里，x_cgo_sigaction 有 11 条 VEX 编码指令（vpxor 之类）。
-        # 那就是没有 AVX 的机器一加载就 SIGILL 的原因，而它不会在编译时报警，
-        # 只在别人机器上崩。所以在 CI 里数一遍：x86 产物里 VEX 前缀必须为零。
+      - name: The tunnel module carries no AVX in its signal path
+        # 没有 AVX 的机器一加载就 SIGILL，原因是 Go 运行时自带的那段 C：
+        # x_cgo_sigaction 用 memset 清一个结构体，gcc 把它向量化成 vpxor，
+        # 编译期就焊进产物。加载时运行时第一件事就是装信号处理器，第一条
+        # vpxor 就炸，隧道代码一行都跑不到。
         #
-        # 只查 x86：arm64 的 NEON 是基线，不存在这个问题。
+        # 只查这一段，不查全文件。
+        #
+        # 全局数"v 开头的指令"会误伤：verr/verw 是 x86 的系统指令、不是 AVX，
+        # 而别的库里合法使用 AVX 也不会崩——它们有运行时 CPUID 检测，走不到
+        # 那条路径。把所有 AVX 都禁掉等于让整个产物降到 SSE2，代价是真实存在的。
+        # 真正致命的只有"在 CPUID 检测之前就执行"的那部分，而 C 代码就是这样。
+        #
+        # 判据：C 编译器生成的、位于 cgo 信号处理函数里的 VEX 编码指令必须为零。
         run: |
           set -euo pipefail
-          # VEX 编码：C5 / C4 / 62 作为指令前缀出现。用 objdump 反汇编后数 mnemonic
-          # 以 v 开头的行（vpxor/vmovdqa/vzeroupper...），它们只可能来自 VEX/EVEX。
-          count=$(objdump -d fetch-x86.so \
-            | awk '$2 ~ /^v[a-z]/ { n++ } END { print n+0 }')
-          echo "x86 产物里的 VEX 指令数：$count"
-          if [ "$count" -ne 0 ]; then
-            echo "::error::fetch-x86.so 含 $count 条 AVX 指令，没有 AVX 的机器会 SIGILL"
-            objdump -d fetch-x86.so | awk '$2 ~ /^v[a-z]/ { print }' | head -20
+
+          # 把 objdump 的输出按函数切开，只看 cgo 信号相关的符号。
+          # 名字在 Go 的不同版本间会变（x_cgo_sigaction / _cgo_sigaction），
+          # 所以用通配匹配，两个都覆盖到。
+          hits=$(objdump -d fetch-x86.so \
+            | awk '
+                /^[0-9a-f]+ <.*>:/ {
+                    fn = $0
+                    keep = (fn ~ /cgo_sigaction|cgo_signal|cgo_trampoline/)
+                    next
+                }
+                keep && $2 ~ /^v[a-z]/ { print fn "  " $0 }
+              ')
+
+          if [ -n "$hits" ]; then
+            echo "::error::cgo 信号处理路径里仍有 VEX 编码指令，没有 AVX 的机器会 SIGILL"
+            echo "$hits" | head -20
             exit 1
           fi
+          echo "cgo 信号路径干净：0 条 VEX 指令"
+
+          # 顺带报一个总数，仅供观察，不作为失败条件。
+          #
+          # 这个数字不为零是正常的：klauspost、x/crypto 之类都有 CPUID 检测，
+          # 在没 AVX 的机器上不会走到那些指令。把它当失败条件等于放弃所有向量
+          # 优化，而那正是我们不想付的代价。
+          total=$(objdump -d fetch-x86.so | awk '$2 ~ /^v[a-z]/ { n++ } END { print n+0 }')
+          echo "全文件 VEX 指令数（仅供参考，有 CPUID 保护的库允许非零）：$total"
 
       - name: Seal both variants
         run: |
