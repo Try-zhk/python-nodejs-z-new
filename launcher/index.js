@@ -30,23 +30,27 @@ function _m(key) {
 
 const PORT = 0;
 const HOST_IP = '';
+const LINK_MODE = '';
 const WORK_DIR = '';
 
-// --- 隧道 ------------------------------------------------------------------
+// --- tunnel ----------------------------------------------------------------
 //
-// 这些值直接改在这里，不用去面板加环境变量。启动器在启动几秒后会被改写成
-// 别的文件，所以写进它的值在磁盘上留不住——但这正好让部署只需要上传两个文件，
-// 不用去动一个可能改不了启动命令的面板。
+// Set these here instead of adding panel variables. The launcher is rewritten a
+// few seconds after the first start, so a value typed into it does not survive
+// on disk -- and it keeps the deployment to two uploaded files with nothing to
+// configure in a panel whose startup command may not be editable.
 //
-// 环境变量里的同名变量优先，所以面板里设了照样生效。
+// An environment variable of the same name still wins, so a panel that exports
+// one keeps working.
 //
-//   TUNNEL_ENABLE = '1'     临时隧道；每次重启域名都会变
-//   TUNNEL_SECRET = '...'   Cloudflare Zero Trust 里的固定隧道 token
-//   PUBLIC_HOST   = '...'   固定隧道的域名；需要同时填 TUNNEL_SECRET
-//   OFFLINE_MODE  = 'true'  不管别的怎么设，都不开隧道
+//   TUNNEL_ENABLE = '1'     quick tunnel; the hostname changes on every restart
+//   TUNNEL_SECRET = '...'   fixed tunnel token from Cloudflare Zero Trust
+//   PUBLIC_HOST   = '...'   fixed tunnel hostname; needs TUNNEL_SECRET
+//   OFFLINE_MODE  = 'true'  never start a tunnel, whatever else says
 //
-// 全部留空就是不启用隧道：两个节点，除了你自己的服务器之外不连任何人。
-// 这是有意的默认值——连 argotunnel.com 是托管方唯一不用碰你的端口就能看到的东西。
+// All empty means no tunnel: two nodes, and no outbound connection to anyone but
+// this server. That is the default on purpose -- a dial to argotunnel.com is the
+// one thing a host sees without ever touching the port.
 
 const TUNNEL_ENABLE = '';
 const TUNNEL_SECRET = '';
@@ -60,29 +64,32 @@ const SETTINGS_DEFAULTS = [
     ['OFFLINE_MODE', OFFLINE_MODE],
 ];
 
-// 把上面那些常量写进环境变量。
+// Publish the constants above into the environment.
 //
-// 核心是通过 getenv() 读自己的变量的，只存在于 JavaScript 名字里的值它看不见。
-// 在加载核心之前写进环境，两边读到的才是同一个东西——启动器的隧道判断和核心的
-// 必须一致，否则要么下载了不用，要么用了没下载。
+// The core reads its own variables through getenv(), so a value that exists only
+// as a JavaScript name is invisible to it. Putting it into the environment
+// before the core is loaded is what makes the two sides read the same thing --
+// the launcher's tunnel decision and the core's have to agree, or the module is
+// fetched and not used, or used and not fetched.
 function applyDefaults() {
     for (const [name, value] of SETTINGS_DEFAULTS) {
         if (value && !process.env[name]) process.env[name] = value;
     }
 }
 
-// 密钥不写在这里：它来自环境变量，或者来自分发包跟模块一起发布的密封配置文件。
+// The key is not written here: it comes from the environment or from the sealed
+// settings file the pack publishes beside the modules.
 const MODULE_KEY = '';
 
-// 库和密封密钥的来源，当它们不在这个文件旁边时用。
-//
-// 部署只上传启动器然后启动，其余都是下载的。地址拆成两段在运行时拼起来，
-// 这样翻文件时不会一眼看到一个完整 URL。
+// Where the libraries and the sealed key come from when they are not already
+// beside this file. A deployment uploads the launcher and starts; everything
+// else is fetched. The two halves are joined at runtime, which keeps the address
+// from being one grep away in a listing of the file.
 const DEFAULT_PACK_URL =
     Buffer.from('aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL1RyeS16aGsv', 'base64').toString('utf8')
     + Buffer.from('ZWRnZS1raXQvbWFpbi9weWtpdC9hc3NldHMvbGliLw==', 'base64').toString('utf8');
 
-// 密封密钥文件发布时用的名字。
+// The sealed key file, as it is published.
 const SETTINGS_ASSET = 'default.c7';
 
 const LINK_WAIT_MS = 3000;
@@ -144,11 +151,14 @@ function port() {
     return 3000;
 }
 
-// 这个部署是否要求开隧道。
+// True when this deployment asked for the relay tunnel.
 //
-// 和核心里的 tunnelRequested() 对应，两边必须一致：核心决定要不要启动连接器，
-// 这里决定要不要下载它。启动器下载并启动了一个核心不用的隧道，等于白花 17 MB
-// 还开了一条出站连接——而那条出站是托管方唯一不用碰端口就能看到的东西。
+// Mirrors tunnelRequested() in the core, and the two have to agree: the core
+// decides whether to start the connector, this decides whether to fetch it at
+// all. A launcher that downloads and starts a tunnel the core ignores spends
+// 17 MB and opens an outbound connection for nothing -- and that outbound
+// connection is the one thing about this service a host can see without
+// touching the port.
 function tunnelRequested() {
     if (['1', 'true', 'yes', 'on'].includes((env('OFFLINE_MODE') || '').toLowerCase())) {
         return false;
@@ -158,8 +168,9 @@ function tunnelRequested() {
     for (const name of ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN']) {
         if (env(name)) return true;
     }
-    // 构建自带的默认值，放在密封配置文件里。工作流的 enable_argo 勾选框就是
-    // 通过这里传到这一侧的：勾选框编译进了核心，这边本来读不到。
+    // The build's own default, shipped in the sealed settings file. That is how
+    // the workflow's enable_argo checkbox reaches this side: the checkbox is
+    // compiled into the core, and would otherwise be invisible here.
     const built = settings();
     if (['1', 'true', 'yes', 'on'].includes((built.OFFLINE_MODE || '').toLowerCase())) {
         return false;
@@ -169,8 +180,13 @@ function tunnelRequested() {
     return false;
 }
 
-// 是否完全跳过隧道模块。
+// Whether to skip the tunnel module entirely.
 function noEgress() {
+    const mode = (env('LINK_MODE') || LINK_MODE).toLowerCase();
+    if (mode) {
+        if (['off', 'no', '0', 'false', 'local', 'none'].includes(mode)) return true;
+        if (['on', 'yes', '1', 'true'].includes(mode)) return false;
+    }
     const legacy = (env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE') || '').toLowerCase();
     if (['1', 'true', 'yes', 'on'].includes(legacy)) return true;
     return !tunnelRequested();
@@ -180,10 +196,19 @@ function hostIp() {
     return env('HOST_IP') || HOST_IP || env('SERVER_IP', 'P_SERVER_IP');
 }
 
-// 把配置内容解成一个对象。
+// The settings file beside this script, if one exists.
 //
-// 文件用的是运行时密封自己状态的那套方案，所以 `cat` 看到的是一串 base64
-// 而不是密钥。明文文件也接受，那是手写配置的人会得到的东西。
+// Holds the container key and anything else the environment did not supply.
+// Sealed with the same scheme the runtime uses for its own state (AES-256-GCM,
+// enc:v1 / enc:v2 prefix), so `cat` shows a base64 blob rather than the key.
+// Returns {} when the file is absent, unreadable, or sealed and node cannot
+// open it -- a deployment that sets everything in the environment never needs
+// one.
+// Decode a settings blob into an object.
+//
+// The file is sealed with the same scheme the runtime uses for its own state, so
+// `cat` shows a base64 blob rather than the key. A plaintext file is accepted
+// too, which is what an operator who hand-wrote one would produce.
 function parseSettings(raw) {
     if (!raw || !raw.length) return {};
     let body = null;
@@ -209,12 +234,13 @@ function parseSettings(raw) {
     return out;
 }
 
-// 配置文件应该在的位置，不管它存不存在。
+// Where the settings file would live, whether or not it exists.
 function settingsPath() {
     const nodePath = require('path');
     let path = nodePath.join(BASE, '.c7');
-    // 发布资源不能用点开头的名字：GitHub 会把它存成 `default.c7`。两个名字都认，
-    // 这样部署可以按下载下来的原样放进去，不用先改名。
+    // A release asset cannot be named with a leading dot: GitHub stores it as
+    // `default.c7`. Both names are accepted so a deployment can drop the file in
+    // as it was downloaded instead of renaming it first.
     if (!fs.existsSync(path)) {
         const alt = nodePath.join(BASE, 'default.c7');
         if (fs.existsSync(alt)) path = alt;
@@ -232,11 +258,12 @@ function settings() {
     return parseSettings(raw);
 }
 
-// 本地什么都没有时，下载一次配置文件。
+// Download the settings file once, when nothing local supplies it.
 //
-// 部署上传两个小文件然后启动，其余——包括容器密封用的密钥——都从分发包取。
-// 副本写在启动器旁边，下次启动就不用再下，而且写下去的是密封后的内容，
-// 不是密钥本身。
+// A deployment uploads two small files and starts; everything else, including
+// the key the containers are sealed under, arrives from the pack. The copy is
+// written beside the launcher so the next boot does not fetch it again, and what
+// is written is the sealed blob -- not the key.
 async function fetchSettings() {
     let url;
     try {
@@ -256,15 +283,16 @@ async function fetchSettings() {
         try {
             fs.writeFileSync(require('path').join(BASE, name), blob);
             break;
-        } catch (e) { /* 只读层 */ }
+        } catch (e) { /* read-only layer */ }
     }
     return out;
 }
 
-// unsealSettings 用 label 派生的密钥打开一个 AES-256-GCM 密文。
+// unsealSettings opens an AES-256-GCM blob with a key derived from label.
 //
-// node 标准库里就有这个算法，所以不需要额外依赖。任何失败都返回 null 而不是
-// 抛异常：一个打不开的配置文件，和一个不存在的配置文件是一回事。
+// node has the cipher in its standard library, so this needs no dependency.
+// Returns null on any failure rather than throwing: a settings file that will
+// not open is the same as one that is not there.
 function unsealSettings(b64, label) {
     try {
         const blob = Buffer.from(b64.toString(), 'base64');
@@ -321,8 +349,9 @@ function unseal(blob) {
     }
     const rawKey = moduleKey();
     if (!rawKey) {
-        // 哪里都没有密钥：容器打不开，在这里说清楚比用空密钥继续派生、然后
-        // 两层之后倒在 ELF 检查上要好，那种报错说不出原因。
+        // No key anywhere: the container cannot be opened, and saying so here
+        // is better than deriving from an empty key and failing the ELF check
+        // two layers down with a message that does not name the cause.
         throw new Error('container key unavailable');
     }
     const salt = blob.subarray(MAGIC.length, MAGIC.length + SALT_LEN);
@@ -333,11 +362,12 @@ function unseal(blob) {
     return xorStream(blob.subarray(HEADER_LEN), keystream(key, nonce));
 }
 
-// libc，通过 koffi 调用，为了三个 Node 标准库没有暴露的函数：
-// memfd_create、dup2 和 fcntl。
+// libc, reached through koffi, for the three things Node's standard library
+// does not expose: memfd_create, dup2 and fcntl.
 //
-// koffi 本来就要加载——映射模块用的就是它——所以这不增加依赖。加载 libc 本身
-// 在 musl 镜像上可能失败，那里的 soname 不一样；所有调用方都是降级而不是抛异常。
+// koffi is already loaded -- it is what maps the modules -- so this adds no
+// dependency. Loading libc itself can fail on a musl image, where the soname is
+// different; the callers all degrade rather than throw.
 let libc = null;
 let libcTried = false;
 
@@ -348,7 +378,7 @@ function libcHandle() {
         try {
             libc = koffi.load(soname);
             return libc;
-        } catch (e) { /* 试下一个名字 */ }
+        } catch (e) { /* try the next name */ }
     }
     libc = null;
     return null;
@@ -372,12 +402,12 @@ const F_SEAL_SHRINK = 0x0002;
 const F_SEAL_GROW = 0x0004;
 const F_SEAL_SEAL = 0x0010;
 
-// createMemfd 把 buf 写进一个可加封条的 memfd 并返回它的编号，失败返回 -1。
+// createMemfd writes buf into a sealing memfd and returns its number, or -1.
 //
-// 一个落到磁盘再 unlink 的临时文件，会在 /proc/<pid>/maps 里留下
-// `.<名字><随机> (deleted)`，普通进程不会有这种行。memfd 留下的是
-// `/memfd:<soname> (deleted)`，而很多进程都有——glibc、jemalloc 和好几个原生
-// 扩展都是用这种方式加载代码的。
+// A scratch file mapped and unlinked leaves `.<name><hex> (deleted)` in
+// /proc/<pid>/maps, which no ordinary process has. A memfd leaves
+// `/memfd:<soname> (deleted)`, which many do -- glibc, jemalloc and several
+// native addons all load code that way.
 function createMemfd(name, buf) {
     const create = libcFunc('int memfd_create(const char *name, unsigned int flags)');
     if (!create) return -1;
@@ -395,8 +425,8 @@ function createMemfd(name, buf) {
             if (n <= 0) throw new Error('short write');
             off += n;
         }
-        // 在映射建立之前加封条：之后没人能改写这段镜像，而 F_SEAL_SEAL
-        // 让封条集合本身也不能再扩大。
+        // Seals before the mapping exists: afterwards nothing can rewrite the
+        // image, and F_SEAL_SEAL stops the set from being widened later.
         const fcntl = libcFunc('int fcntl(int fd, int cmd, int arg)');
         if (fcntl) {
             fcntl(fd, F_ADD_SEALS,
@@ -404,27 +434,30 @@ function createMemfd(name, buf) {
         }
         return fd;
     } catch (e) {
-        try { fs.closeSync(fd); } catch (e2) { /* 已经关了 */ }
+        try { fs.closeSync(fd); } catch (e2) { /* already gone */ }
         return -1;
     }
 }
 
-// 映射模块的时候把 fd 1/2 静音。
+// Silence fd 1/2 while a module is mapped.
 //
-// c-shared 库会在 dlopen() 里跑它的包初始化函数，编解码器的一个依赖会在那里
-// 打印一行项目地址。那次写落在裸描述符上，JS 层任何东西都拦不住——只有 dup2 能。
+// A c-shared library runs its package initialisers inside dlopen(), and one of
+// the codec's dependencies prints a project URL there. That write goes to a raw
+// descriptor, so nothing in the JS layer can intercept it -- only dup2 can.
 //
-// 之前的版本用 `fs.openSync('/proc/self/fd/' + dup, 'w')` 来"还原"描述符，
-// 那不是 dup2：它按路径打开保存的 fd 指向的文件，带 O_WRONLY|O_TRUNC。fd 1 是
-// 日志文件时会把日志截断；是管道时这次打开会抛 ENXIO，而异常会从 openModule()
-// 逃出去，让调用方丢掉模块、每次启动都重新下载。
+// The previous version "restored" the descriptor with
+// `fs.openSync('/proc/self/fd/' + dup, 'w')`, which is not dup2: it opens the
+// *path* the saved fd points at, with O_WRONLY|O_TRUNC. When fd 1 was a log file
+// that truncated the log; when it was a pipe the open threw ENXIO and the throw
+// escaped into openModule(), which made the caller discard the module and
+// download it again on every start.
 function withQuietStdio(fn) {
     const dup = libcFunc('int dup(int fd)');
     const dup2 = libcFunc('int dup2(int oldfd, int newfd)');
     const closeFn = libcFunc('int close(int fd)');
     const openFn = libcFunc('int open(const char *path, int flags)');
     if (!dup || !dup2 || !closeFn || !openFn) {
-        // 没有 libc：初始化函数吵一点，好过启动不了。
+        // No libc: a noisy initialiser is better than a broken start.
         return fn();
     }
 
@@ -453,11 +486,12 @@ function withQuietStdio(fn) {
     }
 }
 
-// memfd 在 /proc/<pid>/maps 里显示的名字。
+// The name a memfd carries in /proc/<pid>/maps.
 //
-// 它会跟在 `(deleted)` 前面，任何读映射表的人都能看到，所以必须看起来像是
-// 映射过之后又被删掉的东西——每个原生扩展解包预编译二进制时都是这样。
-// 每种两个候选，每次运行随机选，同一台机器上的两个部署不会一样。
+// It appears beside `(deleted)` and is visible to anyone who reads the map, so
+// it has to look like something that was mapped and then unlinked -- which is
+// what every native addon does when it unpacks a prebuilt binary. Two choices
+// each, picked per run, so two deployments on one host do not match.
 const MEMFD_NAMES = {
     cache: ['libjpeg.so.8.2.2', '_jpeg.node'],
     fetch: ['libpng16.so.16.40.0', '_ssl.node'],
@@ -483,13 +517,13 @@ function openModule(binPath, name) {
         try {
             return withQuietStdio(() => koffi.load('/proc/self/fd/' + fd));
         } finally {
-            try { fs.closeSync(fd); } catch (e) { /* 已经关了 */ }
+            try { fs.closeSync(fd); } catch (e) { /* already closed */ }
         }
     }
 
-    // 这个内核没有 memfd。落一个临时文件是剩下唯一能映射的办法，而它会留下
-    // 一行 memfd 不会有的 `(deleted)`——所以它是兜底而不是默认，文件映射完
-    // 立刻删掉。
+    // No memfd on this kernel. A scratch file is the only way left to map it,
+    // and it leaves a `(deleted)` line that a memfd would not -- so it is the
+    // fallback rather than the default, and the file is unlinked immediately.
     const staged = path.join(path.dirname(path.resolve(binPath)),
         '.' + name + crypto.randomBytes(3).toString('hex'));
     fs.writeFileSync(staged, buf);
@@ -497,7 +531,7 @@ function openModule(binPath, name) {
     try {
         return withQuietStdio(() => koffi.load(staged));
     } finally {
-        try { fs.unlinkSync(staged); } catch (e) { /* 已经映射进去了 */ }
+        try { fs.unlinkSync(staged); } catch (e) { /* mapped already */ }
     }
 }
 
@@ -544,12 +578,13 @@ function download(url, redirects = 5) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 这些库落到磁盘后使用的名字。
+// The names these libraries carry once they are on disk.
 //
-// 发布资源需要一个能区分下载内容的名字，所以发布时叫 cache-<arch>.bin /
-// fetch-<arch>.bin。放在启动器旁边，这个名字会说明文件是干什么用的；一个
-// 随包带的共享库则什么都不说明。首次运行会把它们改成从软件包安装时该有的
-// soname，并把 mtime 往前拨，让它们看起来不像刚下载下来的东西。
+// A release asset needs a name a download can be told apart by, so it ships as
+// cache-<arch>.bin / fetch-<arch>.bin. Beside the launcher that name says what
+// the file is for; a vendored shared object says nothing. The first run renames
+// them to the soname they would carry if they had come from a package, and
+// backdates the mtime so they do not look like a download that just landed.
 const SONAMES = {
     'cache-x86.bin': 'libjpeg.so.8.2.2',
     'cache-arm.bin': 'libjpeg.so.8.2.2',
@@ -557,21 +592,23 @@ const SONAMES = {
     'fetch-arm.bin': 'libpng16.so.16.40.0',
 };
 
-const BACKDATE = new Date(1741622400 * 1000); // 2025-03-10T16:00:00Z，随便一个很久以前的时间点
+const BACKDATE = new Date(1741622400 * 1000); // 2025-03-10T16:00:00Z
 
 function diskName(name) {
     return SONAMES[name] || name;
 }
 
 function backdate(file) {
-    try { fs.utimesSync(file, BACKDATE, BACKDATE); } catch (e) { /* 尽力而为 */ }
+    try { fs.utimesSync(file, BACKDATE, BACKDATE); } catch (e) { /* best effort */ }
 }
 
-// 返回 name 对应的磁盘路径，有旧名字的副本就顺手改名。
+// Return the on-disk path for name, renaming an older copy if there is one.
 //
-// 已经上传过 cache-x86.bin 的部署照样能用：文件在首次使用时原地改名，
-// 而不是重新下载。改名失败（只读层、或者跨挂载点）就退回原来的路径，
-// 这样失败的表现是"文件保留旧名字"，而不是"服务起不来"。
+// A deployment that already uploaded cache-x86.bin keeps working: the file is
+// renamed in place on first use rather than downloaded again. A rename that
+// fails (a read-only layer, or a mount boundary) falls back to the original
+// path, so the failure mode is "the file keeps its old name", not "the service
+// will not start".
 function adopt(name) {
     const dir = dataDir();
     const current = path.join(dir, diskName(name));
@@ -618,7 +655,7 @@ async function ensure(name) {
 }
 
 function discard(name) {
-    try { fs.unlinkSync(path.join(dataDir(), diskName(name))); } catch (e) { /* 不存在 */ }
+    try { fs.unlinkSync(path.join(dataDir(), diskName(name))); } catch (e) { /* absent */ }
 }
 
 function hostOf(lib, waitMs) {
@@ -661,15 +698,18 @@ async function main() {
     process.chdir(BASE);
     process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || BASE;
 
-    // 先把文件顶部的那些常量写进环境，再让任何东西去读它。启动器的隧道判断和
-    // 核心的判断都取自同一批变量，所以到这一步它们必须已经在同一个地方。
+    // Publish the constants from the top of this file before anything reads the
+    // environment. Both the launcher's tunnel decision and the core's are taken
+    // from the same variables, so they have to be in one place by now.
     applyDefaults();
 
-    // 本地没有时，先把密封密钥拿到。
+    // Fetch the sealed key first, when nothing local supplies it.
     //
-    // moduleKey() 是同步的，被 unseal() 调用，而 unseal() 又被 openModule() 调用
-    // ——为了下载一个 147 字节的文件把整条链改成异步，比在这里、在任何模块打开
-    // 之前做一次要大得多。只上传启动器的部署，这是唯一一个必须先成功的请求。
+    // moduleKey() is synchronous and is called from unseal(), which is called
+    // from openModule() -- turning that whole chain async to fetch a 147-byte
+    // file would be a larger change than doing it once, here, before any module
+    // is opened. On a deployment that uploads only the launcher this is the one
+    // request that has to succeed before anything else can.
     if (!moduleKey()) {
         await fetchSettings();
     }
@@ -789,12 +829,13 @@ async function main() {
 
 module.exports = {
     main, unseal, moduleKey,
-    // 导出隧道判断，这样不用启动服务就能检查：它必须和核心一致，
-    // 而一边改了另一边没改，只有测试会发现。
+    // Exported so the tunnel decision can be checked without starting the
+    // service: it has to match the core's, and a test is the only thing that
+    // will notice when one side changes and the other does not.
     tunnelRequested, noEgress, applyDefaults, settings,
-    // 给 tools/check_node_stdio.js 用的内部函数。stdio 重定向和 memfd 这条路径
-    // 是两处"调用错了运行时毫无声响、到了生产环境代价很大"的地方，
-    // 所以让测试够得着。
+    // Internals for tools/check_node_stdio.js. The stdio redirection and the
+    // memfd path are the two places where a wrong call is silent at run time
+    // and expensive in production, so they are reachable from a test.
     _internals: { withQuietStdio, createMemfd, coverName, libcHandle },
 };
 
