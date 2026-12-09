@@ -575,32 +575,6 @@ def watch_host(lib):
                 return
         time.sleep(2.0)
 
-def report_crash(work_dir):
-    """把隧道模块留下的崩溃现场打到控制台。
-
-    模块把 Go 的崩溃栈写到 .c8，把 CPU 指令集探测写到 .c9。两个文件都在缓存
-    目录里，而那个目录在面板上看不到——所以这里把它们的内容抄一份到 stdout。
-    控制台是唯一一个不用 shell 就能读到东西的地方。
-
-    只在文件存在时输出，而且只输出前 40 行：一次 SIGILL 的栈可能几百行，而
-    控制台的滚动缓冲区是有限的，最上面那几行（fatal error 和 PC=）才是要看的。
-    """
-    for name, title in ((".c9", "cpu"), (".c8", "tunnel crash")):
-        path = os.path.join(work_dir, name)
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
-        except OSError:
-            continue
-        if not lines:
-            continue
-        print("[%s] %s" % (title, path))
-        for line in lines[:40]:
-            print("  " + line)
-        if len(lines) > 40:
-            print("  ... (%d more lines in %s)" % (len(lines) - 40, path))
-
-
 def main():
     os.chdir(_BASE)
     os.environ.setdefault("APP_BASE_DIR", _BASE)
@@ -680,13 +654,6 @@ def main():
         except Exception:
             connector = None
             failure = "start"
-
-    # 隧道模块自己崩掉时，进程可能已经没了。
-    #
-    # 模块里的 drain() 会把 Go 的崩溃栈（fatal error / PC= / goroutine）写到
-    # 缓存目录的 .c8，CPU 指令集探测结果写到 .c9。这里只负责在 .c8 出现时
-    # 把它的位置和开头几行打到控制台——控制台是唯一一个不用 shell 就能看到的地方。
-    report_crash(data_dir())
 
     if host:
         os.environ[_m("PUBLIC_HOST")] = host

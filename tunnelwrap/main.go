@@ -13,9 +13,7 @@ import (
 	"log"
 	"net"
 	"os"
-	"path/filepath"
 	"regexp"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -23,7 +21,6 @@ import (
 	"unsafe"
 
 	"github.com/urfave/cli/v2"
-	"golang.org/x/sys/cpu"
 	"golang.org/x/sys/unix"
 
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
@@ -69,65 +66,6 @@ func init() {
 	log.SetOutput(io.Discard)
 	debug.SetGCPercent(40)
 	applyUpstreamProxy()
-
-	// 崩溃时把栈留住，而不是让它随 stderr 一起消失。
-	//
-	// GOTRACEBACK=crash 让运行时在致命信号上打印完整栈（而不是默认的
-	// "只打当前 goroutine"），并且不吞掉 SIGILL 这类信号。这个变量必须在
-	// 运行时初始化之前设好，init() 是最后一次机会。
-	_ = os.Setenv("GOTRACEBACK", "crash")
-
-	// 落盘路径放在宿主给的缓存目录里，和其他状态文件同一套命名（.c8）。
-	// 拿不到目录就不落——崩溃日志不是服务的一部分，没有它也要能跑。
-	if dir := crashDir(); dir != "" {
-		g_crashPath = filepath.Join(dir, ".c8")
-		recordCPU(dir)
-	}
-}
-
-// crashDir 返回崩溃日志和 CPU 记录写到哪里，空表示不写。
-//
-// 顺序和启动器的 data_dir() 一致：WORK_DIR / APP_BASE_DIR 优先，然后 /tmp/.cache，
-// 这样两边写在同一个目录，运维只需要看一个地方。
-func crashDir() string {
-	candidates := []string{
-		os.Getenv("WORK_DIR"),
-		os.Getenv("APP_BASE_DIR"),
-	}
-	for _, base := range candidates {
-		if base == "" {
-			continue
-		}
-		dir := filepath.Join(base, ".cache")
-		if err := os.MkdirAll(dir, 0o755); err == nil {
-			return dir
-		}
-	}
-	dir := filepath.Join(os.TempDir(), ".cache")
-	if err := os.MkdirAll(dir, 0o755); err == nil {
-		return dir
-	}
-	return ""
-}
-
-// recordCPU 把那台机器报告的指令集写一行到 .c8 之前。
-//
-// 这条记录是为 SIGILL 准备的。虚拟化层和模拟层有时会报告一个 CPU 并没有的
-// 特性，于是库的运行时检测通过、执行时炸掉——而崩溃栈只能告诉你崩在哪，不能
-// 告诉你 CPU 自称支持什么。这一行把后者也留下来。
-//
-// 用 x/sys/cpu，它读的是同一条 CPUID，和 x/crypto、klauspost 判断的完全一样。
-func recordCPU(dir string) {
-	line := fmt.Sprintf(
-		"cpu: sse2=%t sse41=%t avx=%t avx2=%t avx512f=%t "+
-			"os=%s arch=%s",
-		cpu.X86.HasSSE2, cpu.X86.HasSSE41, cpu.X86.HasAVX,
-		cpu.X86.HasAVX2, cpu.X86.HasAVX512F,
-		runtime.GOOS, runtime.GOARCH,
-	)
-	if err := os.WriteFile(filepath.Join(dir, ".c9"), []byte(line+"\n"), 0o600); err != nil {
-		return
-	}
 }
 
 var (
@@ -285,8 +223,6 @@ func start(localURL string) int {
 var (
 	g_pipeR        *os.File
 	g_restoreStdio func()
-	// g_crashPath 是崩溃现场落到哪个文件，空表示不落。由 init() 设。
-	g_crashPath string
 )
 
 // redirectStdioToPipe points fd 1 and fd 2 at a pipe we read from, and returns
@@ -352,25 +288,9 @@ func redirectStdioToPipe() func() {
 // drain reads the captured output forever, recording the quick-tunnel host
 // and discarding everything else. It has to keep reading: a full pipe would
 // stall the client. The client's own logs never reach the panel console.
-//
-// 崩溃现场要留下。
-//
-// 以前这里什么都不留，于是"进程被 SIGILL 杀掉"和"隧道自己退出"在控制台上
-// 长得一模一样——都是没有输出。Go 本来会打印 PC= 和 goroutine 栈，只是那几行
-// 也被这层重定向接走了。所以现在认几种行：Go 运行时的致命错误头、PC= 那一行、
-// 以及 panic: 之后的内容，连同前后文一起落到 g_crashPath。
-//
-// 判据是"这行看起来像崩溃"，不是"这行不是正常日志"：cloudflared 的常规输出
-// 里没有任何一种这样的形状，所以误留的可能性很低，而漏掉一次崩溃的代价是整个
-// 排查要从头再来。
 func drain(pipeR *os.File) {
 	scanner := bufio.NewScanner(pipeR)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
-
-	var (
-		keeping  bool
-		keepLeft int
-	)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if match := hostPattern.FindString(line); match != "" {
@@ -380,60 +300,7 @@ func drain(pipeR *os.File) {
 			}
 			hostMu.Unlock()
 		}
-
-		if isCrashLine(line) {
-			keeping = true
-			keepLeft = 200
-		}
-		if keeping {
-			writeCrashLine(line)
-			keepLeft--
-			if keepLeft <= 0 {
-				keeping = false
-			}
-		}
 	}
-}
-
-// isCrashLine 判断这一行是不是崩溃现场的一部分。
-func isCrashLine(line string) bool {
-	switch {
-	case strings.HasPrefix(line, "fatal error:"),
-		strings.HasPrefix(line, "panic:"),
-		strings.HasPrefix(line, "SIGSEGV:"),
-		strings.HasPrefix(line, "SIGILL:"),
-		strings.HasPrefix(line, "SIGBUS:"),
-		strings.HasPrefix(line, "SIGFPE:"),
-		strings.HasPrefix(line, "runtime:"),
-		strings.HasPrefix(line, "goroutine "),
-		strings.HasPrefix(line, "[signal "),
-		strings.Contains(line, "unexpected fault address"),
-		strings.Contains(line, "invalid instruction"):
-		return true
-	}
-	// PC= 那一行形如 "PC=0x1234 m=0 sigcode=2"
-	return strings.HasPrefix(line, "PC=") || strings.Contains(line, "PC=0x")
-}
-
-// writeCrashLine 追加一行到崩溃日志。
-//
-// 用 O_APPEND 而不是自己维护句柄：崩溃可能发生在任意时刻，包括另一次写还没
-// 落盘的时候，让内核负责追加比在进程里加锁可靠。文件放在缓存目录，名字和
-// 其他状态文件同一套（.c8），大小封顶 256 KB——一次崩溃的栈远小于这个数，
-// 而反复崩溃不该把磁盘写满。
-func writeCrashLine(line string) {
-	if g_crashPath == "" {
-		return
-	}
-	f, err := os.OpenFile(g_crashPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > 256<<10 {
-		return
-	}
-	_, _ = f.WriteString(line + "\n")
 }
 
 // restoreStdio puts the host's descriptors back, once.
