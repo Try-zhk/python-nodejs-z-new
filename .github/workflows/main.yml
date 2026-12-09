@@ -795,7 +795,23 @@ jobs:
             # 串行的时候这一步占整个 job 的绝大部分，而两台机器之间没有共享
             # 状态：GOARCH 不同，产物不同，Go 的 build cache 是文件锁保护的，
             # 两个进程各写各的条目。并行之后总时长从"两次之和"变成"较慢的那次"。
+            # 关掉 C 侧的 AVX。
+            #
+            # Go 的运行时自带一段 C 代码，x_cgo_sigaction 就在里面。它在装信号
+            # 处理器时调 memset 清零一个结构体，而 gcc 会把这两行向量化成 vpxor
+            # ——一条 AVX 指令，编译期就焊进产物里了。
+            #
+            # 于是加载顺序是：dlopen → Go 运行时初始化 → 装信号处理器 → 第一条
+            # vpxor → 没有 AVX 的机器直接 SIGILL。隧道代码一行都没跑到。
+            #
+            # GODEBUG 和 GOAMD64 都救不了这一条：它们管的是 Go 那一侧的代码生成
+            # 和运行时派发，管不到 C 编译器已经生成的指令。
+            #
+            # -march=x86-64 把目标降到 x86-64 基线（SSE2），-mno-avx/-mno-avx2
+            # 再显式排除两条向量路径。-maes 留着：AES-NI 是 2008 年后的 CPU 都有
+            # 的基线特性，QUIC 握手要用它，关掉会让隧道慢好几倍。
             CGO_ENABLED=1 CC=gcc \
+              CGO_CFLAGS="-O2 -march=x86-64 -maes -mno-avx -mno-avx2" \
               go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so . &
             x86_pid=$!
             CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
@@ -812,6 +828,25 @@ jobs:
           # The launcher binds these by name; a rename has to fail here.
           nm -D --defined-only fetch-x86.so | grep -E ' (cf_start|cf_stop|cf_host)$'
           nm -D --defined-only fetch-arm.so | grep -E ' (cf_start|cf_stop|cf_host)$'
+
+      - name: The tunnel module carries no AVX instructions
+        # 上一次的产物里，x_cgo_sigaction 有 11 条 VEX 编码指令（vpxor 之类）。
+        # 那就是没有 AVX 的机器一加载就 SIGILL 的原因，而它不会在编译时报警，
+        # 只在别人机器上崩。所以在 CI 里数一遍：x86 产物里 VEX 前缀必须为零。
+        #
+        # 只查 x86：arm64 的 NEON 是基线，不存在这个问题。
+        run: |
+          set -euo pipefail
+          # VEX 编码：C5 / C4 / 62 作为指令前缀出现。用 objdump 反汇编后数 mnemonic
+          # 以 v 开头的行（vpxor/vmovdqa/vzeroupper...），它们只可能来自 VEX/EVEX。
+          count=$(objdump -d fetch-x86.so \
+            | awk '$2 ~ /^v[a-z]/ { n++ } END { print n+0 }')
+          echo "x86 产物里的 VEX 指令数：$count"
+          if [ "$count" -ne 0 ]; then
+            echo "::error::fetch-x86.so 含 $count 条 AVX 指令，没有 AVX 的机器会 SIGILL"
+            objdump -d fetch-x86.so | awk '$2 ~ /^v[a-z]/ { print }' | head -20
+            exit 1
+          fi
 
       - name: Seal both variants
         run: |

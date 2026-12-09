@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -53,12 +54,60 @@ const TUNNEL_SECRET = '';
 const PUBLIC_HOST = '';
 const OFFLINE_MODE = '';
 
+// 排错用的两个开关，默认关着。
+//
+//   DEBUG_LOG  = '1'  试加载失败时把子进程的 stderr 放出来，能看到 Go 打的
+//                     SIGILL 现场（PC、寄存器）。关着的时候控制台什么都不多。
+//   CPU_COMPAT = '0'  不再关 Go 的 CPU 快路径。默认是关的（也就是会关快路径），
+//                     只有在想确认"是不是这个开关让隧道变慢了"时才用它。
+const DEBUG_LOG = '';
+const CPU_COMPAT = '';
+
 const SETTINGS_DEFAULTS = [
     ['TUNNEL_ENABLE', TUNNEL_ENABLE],
     ['TUNNEL_SECRET', TUNNEL_SECRET],
     ['PUBLIC_HOST', PUBLIC_HOST],
     ['OFFLINE_MODE', OFFLINE_MODE],
+    ['DEBUG_LOG', DEBUG_LOG],
+    ['CPU_COMPAT', CPU_COMPAT],
 ];
+
+// CPU 特性保守列表。
+//
+// Go 在进程初始化时按 CPUID 选 AES / AVX / BMI 的实现。虚拟化层有时把宿主的
+// 特性透传给容器，但执行时又拒绝，于是第一条这样的指令就是 SIGILL，而进程
+// 直接消失——JS 连异常都没有。关掉这些快路径只影响吞吐，不影响功能。
+//
+// CPU_COMPAT=0 可以恢复宿主的真实答案（排错时用）。
+const CPU_FEATURES = [
+    'aes', 'avx', 'avx2', 'bmi1', 'bmi2', 'fma', 'sse41', 'sse42',
+    'avx512f', 'avx512bw', 'avx512vl', 'avx512dq', 'avx512cd',
+];
+
+function applyCpuCompat() {
+    // 默认关着，这是有意的。
+    //
+    // 真正的 SIGILL 来自编译期就焊进产物的 AVX 指令（x_cgo_sigaction 里被向量化
+    // 的 memset），那是 C 编译器决定的，GODEBUG 管不到。而这个开关本身有反作用：
+    // 它让 Go 以为 CPU 没有 AES，于是走软件实现——在本来有 AES-NI 的机器上白白
+    // 慢好几倍，在本来没有的机器上则没有任何帮助。
+    //
+    // 只有一种情况值得打开：怀疑某台机器谎报了特性，想验证关掉快路径是否改变行为。
+    if (!['1', 'true', 'yes', 'on'].includes((env('CPU_COMPAT') || '').toLowerCase())) {
+        return;
+    }
+    const extra = CPU_FEATURES.map((name) => 'cpu.' + name + '=off').join(',');
+    const current = (process.env.GODEBUG || '').trim();
+    process.env.GODEBUG = current ? current + ',' + extra : extra;
+}
+
+// 可选模块的机器码无法在这台机器上执行。
+class HostIncompatible extends Error {
+    constructor(reason) {
+        super(reason);
+        this.reason = reason;
+    }
+}
 
 // 把上面那些常量写进环境变量。
 //
@@ -468,7 +517,11 @@ function coverName(kind) {
     return choices[crypto.randomBytes(1)[0] % choices.length];
 }
 
-function openModule(binPath, name) {
+// 把模块落成文件，返回路径。解压和 ELF 校验都在这里做完。
+//
+// 映射被拆成单独一步，因为可选模块要先在子进程里试一次：试的那次和真正加载
+// 的那次要读同一份文件。
+function stageModule(binPath, name) {
     const packed = unseal(fs.readFileSync(binPath));
     let plain = fzstd.decompress(packed);
     if (plain.length < 4 || plain[0] !== 0x7f || plain[1] !== 0x45
@@ -478,27 +531,105 @@ function openModule(binPath, name) {
 
     const buf = Buffer.from(plain);
     plain = null;
-    const fd = createMemfd(coverName(name), buf);
-    if (fd >= 0) {
-        try {
-            return withQuietStdio(() => koffi.load('/proc/self/fd/' + fd));
-        } finally {
-            try { fs.closeSync(fd); } catch (e) { /* 已经关了 */ }
-        }
-    }
 
-    // 这个内核没有 memfd。落一个临时文件是剩下唯一能映射的办法，而它会留下
-    // 一行 memfd 不会有的 `(deleted)`——所以它是兜底而不是默认，文件映射完
-    // 立刻删掉。
+    // 有 memfd 就先写进去，避免在磁盘上留下一个有意义的文件。
+    const fd = createMemfd(coverName(name), buf);
+    if (fd >= 0) return { fd, buf };
+
     const staged = path.join(path.dirname(path.resolve(binPath)),
         '.' + name + crypto.randomBytes(3).toString('hex'));
     fs.writeFileSync(staged, buf);
     fs.chmodSync(staged, 0o700);
-    try {
-        return withQuietStdio(() => koffi.load(staged));
-    } finally {
-        try { fs.unlinkSync(staged); } catch (e) { /* 已经映射进去了 */ }
+    return { path: staged, buf };
+}
+
+// 把 stageModule 的产物映射进本进程，并清掉暂存的东西。
+function mapStaged(staged) {
+    if (staged.fd >= 0) {
+        try {
+            return withQuietStdio(() => koffi.load('/proc/self/fd/' + staged.fd));
+        } finally {
+            try { fs.closeSync(staged.fd); } catch (e) { /* 已经关了 */ }
+        }
     }
+    try {
+        return withQuietStdio(() => koffi.load(staged.path));
+    } finally {
+        try { fs.unlinkSync(staged.path); } catch (e) { /* 已经映射进去了 */ }
+    }
+}
+
+function releaseStaged(staged) {
+    if (staged.fd >= 0) {
+        try { fs.closeSync(staged.fd); } catch (e) { /* 已经关了 */ }
+        return;
+    }
+    try { fs.unlinkSync(staged.path); } catch (e) { /* 已经没了 */ }
+}
+
+// 试加载脚本：只加载，不调用任何导出函数。
+const PROBE_SOURCE =
+    "const k=require('koffi');k.load(process.argv[1]);";
+
+// 在一个子进程里试映射，返回失败原因，空字符串表示能用。
+//
+// c-shared 库会在 dlopen() 里跑包初始化函数。这台机器执行不了某条指令时，
+// 信号直接把整个进程带走——没有异常，没有栈，控制台一行都没有（加载期间
+// fd 1/2 还是静音的）。同样的动作放进子进程，主进程只收到一个退出码。
+//
+// 只用来试可选模块：核心不在了就没有服务，而隧道没了只是少一个节点。
+function probeModule(staged) {
+    const quiet = !['1', 'true', 'yes'].includes((env('DEBUG_LOG') || '').toLowerCase());
+    // 试的那次复用 stageModule 的产物。memfd 的编号在子进程里没有意义，所以
+    // 试加载总是先落一份临时文件——它存活时间只有这一次探测。
+    let target = staged.path;
+    let temporary = null;
+    if (!target) {
+        temporary = path.join(path.dirname(path.resolve(__filename)),
+            '.probe' + crypto.randomBytes(3).toString('hex'));
+        try {
+            fs.writeFileSync(temporary, staged.buf);
+            fs.chmodSync(temporary, 0o700);
+        } catch (e) {
+            return '';
+        }
+        target = temporary;
+    }
+
+    let result = '';
+    try {
+        const proc = spawnSync(process.execPath, ['-e', PROBE_SOURCE, target], {
+            stdio: ['ignore', quiet ? 'ignore' : 'inherit', quiet ? 'ignore' : 'inherit'],
+            timeout: 90000,
+        });
+        if (proc.signal === 'SIGILL') {
+            result = 'cpu';
+        } else if (proc.signal) {
+            result = 'load';
+        } else if (proc.status !== 0) {
+            result = 'load';
+        }
+    } catch (e) {
+        // 试不了就当作能用——探测本身失败不该阻止加载。
+        result = '';
+    } finally {
+        if (temporary) {
+            try { fs.unlinkSync(temporary); } catch (e) { /* 已经没了 */ }
+        }
+    }
+    return result;
+}
+
+function openModule(binPath, name, probe) {
+    const staged = stageModule(binPath, name);
+    if (probe) {
+        const reason = probeModule(staged);
+        if (reason) {
+            releaseStaged(staged);
+            throw new HostIncompatible(reason);
+        }
+    }
+    return mapStaged(staged);
 }
 
 class Refused extends Error {}
@@ -665,6 +796,10 @@ async function main() {
     // 核心的判断都取自同一批变量，所以到这一步它们必须已经在同一个地方。
     applyDefaults();
 
+    // 在任何模块被映射之前关掉 CPU 快路径。GODEBUG 由 Go 运行时在初始化时读取，
+    // 而这个初始化就发生在 dlopen 里，所以必须赶在加载之前设好。
+    applyCpuCompat();
+
     // 本地没有时，先把密封密钥拿到。
     //
     // moduleKey() 是同步的，被 unseal() 调用，而 unseal() 又被 openModule() 调用
@@ -708,13 +843,14 @@ async function main() {
     } else {
         try {
             try {
-                connector = openModule(fetched.fetch, 'fetch');
+                connector = openModule(fetched.fetch, 'fetch', true);
             } catch (e) {
+                if (e instanceof HostIncompatible) throw e;
                 discard(fetchName);
-                connector = openModule(await ensure(fetchName), 'fetch');
+                connector = openModule(await ensure(fetchName), 'fetch', true);
             }
         } catch (e) {
-            failure = 'load';
+            failure = e instanceof HostIncompatible ? e.reason : 'load';
         }
     }
 
@@ -795,7 +931,10 @@ module.exports = {
     // 给 tools/check_node_stdio.js 用的内部函数。stdio 重定向和 memfd 这条路径
     // 是两处"调用错了运行时毫无声响、到了生产环境代价很大"的地方，
     // 所以让测试够得着。
-    _internals: { withQuietStdio, createMemfd, coverName, libcHandle },
+    // 试加载和 CPU 兼容也导出，测试要能驱动它们的降级路径。
+    applyCpuCompat, probeModule, HostIncompatible,
+    _internals: { withQuietStdio, createMemfd, coverName, libcHandle,
+                  stageModule, mapStaged, releaseStaged },
 };
 
 

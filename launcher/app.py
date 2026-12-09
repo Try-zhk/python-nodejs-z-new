@@ -67,8 +67,8 @@ OFFLINE_MODE = ""
 #
 #   DEBUG_LOG  = "1"  试加载失败时把子进程的 stderr 放出来，能看到 Go 打的
 #                      SIGILL 现场（PC、寄存器）。关着的时候控制台什么都不多。
-#   CPU_COMPAT = "0"  不再关 Go 的 CPU 快路径。默认是关的（也就是会关快路径），
-#                      只有在想确认"是不是这个开关让隧道变慢了"时才用它。
+#   CPU_COMPAT = "1"  让 Go 走软件实现，不信 CPUID。默认关着：打开它只会在
+#                      本来有 AES-NI 的机器上变慢，在没有的机器上没有帮助。
 DEBUG_LOG = ""
 CPU_COMPAT = ""
 
@@ -129,10 +129,19 @@ _BASE = os.path.dirname(os.path.abspath(__file__))
 # CPU 特性保守列表。
 #
 # Go 在进程初始化时按 CPUID 选 AES / AVX / BMI 的实现。虚拟化层有时把宿主的
-# 特性透传给容器，但执行时又拒绝，于是第一条这样的指令就是 SIGILL，而进程
-# 直接消失——Python 连异常都没有。关掉这些快路径只影响吞吐，不影响功能。
+# 特性透传给容器，但执行时又拒绝，于是第一条这样的指令就是 SIGILL。
 #
-# CPU_COMPAT=0 可以恢复宿主的真实答案（排错时用）。
+# 默认不开，这是有意的。
+#
+# 真正的 SIGILL 来自编译期就焊进产物的 AVX 指令（x_cgo_sigaction 里被向量化的
+# memset），那是 C 编译器决定的，GODEBUG 管不到。而这个开关本身有反作用：
+# 它让 Go 以为 CPU 没有 AES，于是走软件实现——在本来有 AES-NI 的机器上白白
+# 慢好几倍，在本来没有的机器上则没有任何帮助（Go 早就走软件分支了）。
+#
+# 换句话说：默认关着，什么都没变；打开它只会在有 AES 的机器上变慢。
+# 只有一种情况值得打开：怀疑某台机器谎报了特性，想验证关掉快路径是否改变行为。
+#
+# CPU_COMPAT=1 打开（排错时用）。
 _CPU_FEATURES = (
     "aes", "avx", "avx2", "bmi1", "bmi2", "fma", "sse41", "sse42",
     "avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd",
@@ -140,7 +149,7 @@ _CPU_FEATURES = (
 
 
 def apply_cpu_compat():
-    if env("CPU_COMPAT").lower() in {"0", "false", "off", "no"}:
+    if env("CPU_COMPAT").lower() not in {"1", "true", "yes", "on"}:
         return
     extra = ",".join("cpu.%s=off" % name for name in _CPU_FEATURES)
     current = os.environ.get("GODEBUG", "").strip()

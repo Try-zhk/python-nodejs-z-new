@@ -24,13 +24,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# 兼容性下限，显式钉住。
+# 兼容性下限。
 #
-# 今天 Go 的默认值就是这两个，但默认值会随工具链抬走；而"某些机器一开隧道就
-# SIGILL"正是从指令集下限来的。产物要在便宜的 VPS 和虚拟化宿主上跑，不能假设
-# AVX2/BMI2。
+# GOAMD64 管的是 Go 编译器生成的代码；C 侧的指令要靠 CGO_CFLAGS 单独约束。
+# 两个都要设：x_cgo_sigaction 里的 memset 会被 gcc 向量化成 vpxor，那是编译期
+# 就焊进产物的 AVX 指令，Go 那一侧的任何开关都管不到它。加载时 Go 运行时第一件
+# 事就是装信号处理器，第一条 vpxor 就 SIGILL，隧道代码一行都跑不到。
+#
+# -march=x86-64 把目标降到基线（SSE2），-mno-avx/-mno-avx2 显式排除向量路径。
+# -maes 保留：AES-NI 是 2008 年后的 CPU 都有的特性，QUIC 握手依赖它。
 export GOAMD64="${GOAMD64:-v1}"
 export GOARM64="${GOARM64:-v8.0}"
+export CGO_CFLAGS="${CGO_CFLAGS:--O2 -march=x86-64 -maes -mno-avx -mno-avx2}"
 
 TAGS="${TAGS:-with_quic with_utls}"
 ARCH="$(go env GOARCH)"
