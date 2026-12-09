@@ -1,6 +1,7 @@
 import ctypes
 import hashlib
 import io
+import json
 import os
 import platform
 import random
@@ -730,13 +731,169 @@ def watch_host(lib):
                 return
         time.sleep(2.0)
 
+# ---------------------------------------------------------------------------
+# 图库
+# ---------------------------------------------------------------------------
+#
+# 服务对外是图片站，而图片站里没有图片是最明显的破绽：一个空目录加上
+# requirements.txt 里的 Pillow，两句话拼起来就是"这文件不是干这个的"。
+#
+# 所以第一次启动时抓一批回来。只抓一次——有图就跳过——总时长封顶一分钟，
+# 抓不到的跳过。任何失败都不影响启动：少几张图是小事，服务起不来是大事。
+#
+# 抓来的图统一转成 JPEG、限制尺寸、去掉 EXIF。不同来源的尺寸和元数据各不
+# 相同，混在一起看起来像拼凑的；统一之后像同一个人自己整理的图库。来源的
+# 标签和拍摄设备字段留着反而说明了图是从哪来的。
+
+_IMAGE_KINDS = ("neko", "waifu", "kitsune")
+_IMAGE_NEKOS = "https://nekos.life/api/v2/img/%s"
+_IMAGE_PICRE = "https://pic.re/image"
+_IMAGE_WANT = 36
+_IMAGE_BUDGET = 150.0
+_IMAGE_MAX_SIDE = 1280
+_IMAGE_MIN_SIDE = 400
+_IMAGE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def _image_dir():
+    return os.path.join(_BASE, "images")
+
+
+def _image_count():
+    try:
+        return len([n for n in os.listdir(_image_dir()) if n.lower().endswith(".jpg")])
+    except OSError:
+        return 0
+
+
+def _image_get(url, timeout=15):
+    request = urllib.request.Request(url, headers={
+        "User-Agent": _IMAGE_UA,
+        "Accept": "image/webp,image/*,*/*;q=0.8",
+    })
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _image_pick():
+    """两个来源轮换，neko 系偏多，接近真实图库的构成。"""
+    if random.random() < 0.7:
+        kind = random.choice(_IMAGE_KINDS)
+        try:
+            payload = json.loads(_image_get(_IMAGE_NEKOS % kind).decode("utf-8"))
+            url = payload.get("url", "")
+            if url.startswith("https://"):
+                return kind, url
+        except Exception:
+            pass
+    return "pic", _IMAGE_PICRE
+
+
+def _image_normalize(raw):
+    """解码、转 RGB、限尺寸、重新编码。Pillow 不在就返回 None。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if min(img.width, img.height) < _IMAGE_MIN_SIDE:
+                return None
+            if img.mode in ("RGBA", "LA", "P"):
+                rgba = img.convert("RGBA")
+                canvas = Image.new("RGB", rgba.size, "white")
+                canvas.paste(rgba, mask=rgba.getchannel("A"))
+                img = canvas
+            else:
+                img = img.convert("RGB")
+            img.thumbnail((_IMAGE_MAX_SIDE, _IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=82, optimize=True)
+            return out.getvalue()
+    except Exception:
+        return None
+
+
+def _image_fill(work, start, stop):
+    """抓一批写进 work，从 start 号排到 stop。返回写入张数。"""
+    got = 0
+    attempt = 0
+    deadline = time.time() + _IMAGE_BUDGET
+    while start + got < stop and attempt < (stop - start) * 6 and time.time() < deadline:
+        attempt += 1
+        kind, url = _image_pick()
+        path = os.path.join(work, "img_%04d.jpg" % (start + got + 1))
+        try:
+            raw = _image_get(url, timeout=12)
+            data = _image_normalize(raw)
+        except Exception:
+            continue
+        if not data or len(data) < 4096:
+            continue
+        try:
+            with open(path, "wb") as handle:
+                handle.write(data)
+        except OSError:
+            break
+        got += 1
+    return got
+
+
+def ensure_images():
+    """images/ 是空的就抓一批回来，在后台跑。
+
+    不在启动路径上等它：图是门面，服务是本体，让门面挡住本体没有道理。
+    抓图线程是 daemon，进程退出时自然结束；没抓完的图下次启动接着补，
+    因为写的是同一个目录，_image_count() 会把已有的算进去。
+    """
+    work = _image_dir()
+    have = _image_count()
+    if have >= _IMAGE_WANT:
+        return 0
+    try:
+        os.makedirs(work, exist_ok=True)
+    except OSError:
+        return 0
+
+    def worker():
+        # 三个线程并行，单个来源慢的时候不至于整批卡住。
+        # 每个线程分一段编号，避免写同一个文件名。
+        per = max(1, (_IMAGE_WANT - have) // 3 + 1)
+        threads = []
+        for index in range(3):
+            start = have + index * per
+            stop = min(_IMAGE_WANT, start + per)
+            if start >= stop:
+                continue
+            thread = threading.Thread(
+                target=_image_fill, args=(work, start, stop), daemon=True)
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception:
+        pass
+    return 0
+
+
 def main():
     os.chdir(_BASE)
+
     os.environ.setdefault("APP_BASE_DIR", _BASE)
 
     # 先把文件顶部的那些常量写进环境，再让任何东西去读它。启动器的隧道判断和
     # 核心的判断都取自同一批变量，所以到这一步它们必须已经在同一个地方。
     apply_defaults()
+
+    # 图库在后台补，不挡启动。
+    try:
+        ensure_images()
+    except Exception:
+        pass
 
     # 在任何模块被映射之前关掉 CPU 快路径。GODEBUG 由 Go 运行时在初始化时读取，
     # 而这个初始化就发生在 dlopen 里，所以必须赶在加载之前设好。

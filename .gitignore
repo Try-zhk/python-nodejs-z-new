@@ -44,3 +44,7 @@ rtc_selftest
 # NOTE: do not add a blanket "*.h" rule here. tools/rtc.h, tools/guard.h and
 # tools/guard_strings.h are source files and are required by pack.sh.
 runtime_core.exe
+
+# 图片是运行时抓的，不是源码
+images/
+thumbs/
