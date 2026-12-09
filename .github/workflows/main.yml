@@ -94,6 +94,13 @@ env:
   SINGBOX_TAGS: "with_quic with_utls"
   GO_VERSION: "1.27"
   GARBLE_VERSION: "v0.18.0"
+  # 指令集下限，显式钉死。
+  #
+  # Go 的默认值今天就是这两个，但默认值会跟着工具链走，而产物的目标是一堆
+  # 便宜 VPS 和虚拟化宿主——它们报告的特性常常在真机上执行不了。钉住这两行，
+  # 换 Go 版本也不会悄悄抬高要求。
+  GOAMD64: "v1"
+  GOARM64: "v8.0"
 
 jobs:
   crypto:

@@ -84,6 +84,25 @@ func (s *runtimeState) relayHost() string {
 	return ""
 }
 
+// linkFailure 是宿主报告连接器缺失的原因。
+func (s *runtimeState) linkFailure() string {
+	return strings.ToLower(strings.TrimSpace(s.getEnv("LINK_FAIL", "")))
+}
+
+// hardLinkFailure 判断这个原因是否意味着确实没有连接器在跑。
+//
+// warming 刻意不在此列：连接器已经起来，只是地址还没送到，下一次刷新可能就有了。
+// 其余的都是本进程内的终态——模块被拒、没下载到、映射不了、起不来、或者已经死了。
+// 固定隧道的部署无论如何都会在配置里带着域名，所以少了这个判断，核心就会公布一个
+// 连接器根本不存在的隧道节点：看起来健康，实际一个字节也带不动。
+func hardLinkFailure(reason string) bool {
+	switch reason {
+	case "refused", "download", "load", "start", "cpu", "stopped":
+		return true
+	}
+	return false
+}
+
 // adoptRelayHost takes a hostname that arrived after boot.
 //
 // The connector can register later than the launcher's startup wait; when it
@@ -98,6 +117,11 @@ func (s *runtimeState) adoptRelayHost() {
 	disabled := s.disableArgo
 	s.mu.RUnlock()
 	if disabled {
+		return
+	}
+	// 宿主已经说了连接器没在跑。这时候环境里的域名要么是运维填的固定域名，
+	// 要么是个过时的值，公布出去就是在造一个死节点。
+	if hardLinkFailure(s.linkFailure()) {
 		return
 	}
 	host := s.relayHost()

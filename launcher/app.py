@@ -5,6 +5,7 @@ import os
 import platform
 import random
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -113,6 +114,31 @@ STREAM_LEN = 64 << 10
 LABEL = b"mod|"
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
+
+# CPU 特性保守列表。
+#
+# Go 在进程初始化时按 CPUID 选 AES / AVX / BMI 的实现。虚拟化层有时把宿主的
+# 特性透传给容器，但执行时又拒绝，于是第一条这样的指令就是 SIGILL，而进程
+# 直接消失——Python 连异常都没有。关掉这些快路径只影响吞吐，不影响功能。
+#
+# CPU_COMPAT=0 可以恢复宿主的真实答案（排错时用）。
+_CPU_FEATURES = (
+    "aes", "avx", "avx2", "bmi1", "bmi2", "fma", "sse41", "sse42",
+    "avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd",
+)
+
+
+def apply_cpu_compat():
+    if env("CPU_COMPAT").lower() in {"0", "false", "off", "no"}:
+        return
+    extra = ",".join("cpu.%s=off" % name for name in _CPU_FEATURES)
+    current = os.environ.get("GODEBUG", "").strip()
+    os.environ["GODEBUG"] = (current + "," + extra) if current else extra
+
+
+class HostIncompatible(Exception):
+    """可选模块的机器码无法在这台机器上执行。"""
+
 
 def env(name, *legacy, default=""):
     for key in (name,) + legacy:
@@ -398,8 +424,12 @@ class quiet_stdio:
                 pass
         return False
 
-def open_module(bin_path, name="lib"):
-    """解开一个模块，用一个临时名字落到磁盘上，然后映射它。"""
+def stage_module(bin_path, name="lib"):
+    """解开一个模块，落到临时文件上，返回路径。
+
+    解压和 ELF 校验都在这里做完。映射被拆成单独的步骤，是因为可选模块
+    要先在一个子进程里试一次（见 probe_module），试的那次也要同一份文件。
+    """
     with open(bin_path, "rb") as handle:
         blob = handle.read()
     packed = unseal(blob)
@@ -422,6 +452,11 @@ def open_module(bin_path, name="lib"):
             os.unlink(staged)
             raise ValueError("module did not decrypt to an ELF")
     os.chmod(staged, 0o700)
+    return staged
+
+
+def map_module(staged):
+    """把已经落盘的文件映射进本进程。"""
     try:
         with quiet_stdio():
             return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)
@@ -430,6 +465,43 @@ def open_module(bin_path, name="lib"):
             os.unlink(staged)
         except OSError:
             pass
+
+
+def open_module(bin_path, name="lib"):
+    return map_module(stage_module(bin_path, name))
+
+
+_PROBE_SOURCE = "import ctypes,sys;ctypes.CDLL(sys.argv[1])"
+
+
+def probe_module(staged):
+    """在一个子进程里试映射这个模块，返回失败原因，空字符串表示能用。
+
+    c-shared 库会在 dlopen() 里跑包初始化函数。这台机器执行不了某条指令时，
+    信号直接把整个进程带走——没有异常，没有 traceback，控制台一行都没有
+    （加载期间 fd 1/2 还是静音的）。同样的动作放进子进程，主进程只收到一个退出码。
+
+    只用来试可选模块：核心不在了就没有服务，而隧道没了只是少一个节点。
+    """
+    quiet = env("DEBUG_LOG").lower() not in {"1", "true", "yes"}
+    try:
+        proc = subprocess.run([sys.executable, "-c", _PROBE_SOURCE, staged],
+                              stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL if quiet else None,
+                              timeout=90)
+    except subprocess.TimeoutExpired:
+        # 映射都回不来，放进主进程只会一起卡住。
+        return "load"
+    except Exception:
+        # 试不了就当作能用——试的本身失败，不该阻止加载。
+        return ""
+    if proc.returncode == -signal.SIGILL:
+        return "cpu"
+    if proc.returncode < 0:
+        return "load"
+    return ""
+
 
 class Refused(Exception):
     """对方拒绝了这次下载，重试没有意义。"""
@@ -528,14 +600,40 @@ def discard(name):
     except OSError:
         pass
 
-def load(name, as_name="lib"):
-    """下载、映射，本地副本打不开就重新下一次。"""
+def load(name, as_name="lib", probe=False):
+    """下载、映射，本地副本打不开就重新下一次。
+
+    probe=True 时先让子进程映射一次：隧道模块是可选件，机器跑不了它的时候
+    整个服务不该跟着一起倒下。返回的是原因字符串，不是异常——调用方拿它当
+    诊断字段写进环境变量，核心据此决定要不要公布隧道节点。
+    """
     path = ensure(name)
+
+    def attempt(target):
+        if not probe:
+            return open_module(target, name=as_name), ""
+        staged = stage_module(target, name=as_name)
+        reason = probe_module(staged)
+        if reason:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+            raise HostIncompatible(reason)
+        return map_module(staged), ""
+
     try:
-        return open_module(path, name=as_name)
+        lib, _ = attempt(path)
+        return lib, ""
+    except HostIncompatible as exc:
+        return None, str(exc)
     except Exception:
         discard(name)
-        return open_module(ensure(name), name=as_name)
+        try:
+            lib, _ = attempt(ensure(name))
+            return lib, ""
+        except HostIncompatible as exc:
+            return None, str(exc)
 
 def host_of(lib, wait):
     lib.cf_host.restype = ctypes.c_char_p
@@ -582,6 +680,10 @@ def main():
     # 先把文件顶部的那些常量写进环境，再让任何东西去读它。启动器的隧道判断和
     # 核心的判断都取自同一批变量，所以到这一步它们必须已经在同一个地方。
     apply_defaults()
+
+    # 在任何模块被映射之前关掉 CPU 快路径。GODEBUG 由 Go 运行时在初始化时读取，
+    # 而这个初始化就发生在 dlopen 里，所以必须赶在加载之前设好。
+    apply_cpu_compat()
 
     # 决定下载什么之前，先把密封密钥拿到。
     #
@@ -634,7 +736,9 @@ def main():
         failure = "download"
     else:
         try:
-            connector = load(fetch_name, as_name="fetch")
+            connector, reason = load(fetch_name, as_name="fetch", probe=True)
+            if connector is None:
+                failure = reason or "load"
         except Exception:
             failure = "load"
 
@@ -664,7 +768,10 @@ def main():
     if failure:
         os.environ[_m("LINK_FAIL")] = failure
 
-    core = load(cache_name, as_name="cache")
+    core, core_reason = load(cache_name, as_name="cache")
+    if core is None:
+        # 核心试加载没有 probe，走到这里说明连映射都失败了。
+        raise RuntimeError("cache module is unavailable: %s" % (core_reason or "load"))
 
     boot = core.jpeg_CreateDecompress
     boot.argtypes = [ctypes.c_char_p]

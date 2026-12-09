@@ -2439,7 +2439,11 @@ func rt0(profile *C.char) *C.char {
 	hostReason := strings.TrimSpace(app.getEnv("LINK_FAIL", ""))
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
-	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != ""
+	// 一个"连接器没在跑"的原因，即使配了固定域名也要压掉隧道节点。
+	// 启动器会多报一个宿主侧的原因（cpu：模块在这台机器上跑不起来），
+	// 照样公布的话，客户端拿到的节点握手永远到不了任何地方。
+	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != "" &&
+		!hardLinkFailure(hostReason)
 	if app.tunnelUp {
 		app.tunnelHost = strings.TrimSpace(app.argoDomain)
 		app.tunnelErr = ""

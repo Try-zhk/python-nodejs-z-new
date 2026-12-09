@@ -24,6 +24,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# 兼容性下限，显式钉住。
+#
+# 今天 Go 的默认值就是这两个，但默认值会随工具链抬走；而"某些机器一开隧道就
+# SIGILL"正是从指令集下限来的。产物要在便宜的 VPS 和虚拟化宿主上跑，不能假设
+# AVX2/BMI2。
+export GOAMD64="${GOAMD64:-v1}"
+export GOARM64="${GOARM64:-v8.0}"
+
 TAGS="${TAGS:-with_quic with_utls}"
 ARCH="$(go env GOARCH)"
 case "$ARCH" in
