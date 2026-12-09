@@ -788,11 +788,22 @@ jobs:
             # 串行的时候这一步占整个 job 的绝大部分，而两台机器之间没有共享
             # 状态：GOARCH 不同，产物不同，Go 的 build cache 是文件锁保护的，
             # 两个进程各写各的条目。并行之后总时长从"两次之和"变成"较慢的那次"。
+            # 关掉所有手写汇编。
+            #
+            # 一台不支持 AVX2 的机器上，这个模块一加载就 SIGILL（exit 132），
+            # 而核心模块在同样的机器上正常——差别就在这份依赖树。
+            #
+            # noasm 是 klauspost/compress 认的，purego 是 x/crypto 和标准库
+            # crypto 认的（它们的汇编在 aes-gcm、chacha20、sha256 里）。两个都加，
+            # 汇编路径才真的走不到。
+            #
+            # 代价：压缩和加密慢一些。隧道是 IO 密集的，转发路径不经过这两条，
+            # 所以带宽基本不变。
             CGO_ENABLED=1 CC=gcc \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so . &
+              go build -mod=mod -tags "noasm purego" -buildmode=c-shared -o ../fetch-x86.so . &
             x86_pid=$!
             CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so . &
+              go build -mod=mod -tags "noasm purego" -buildmode=c-shared -o ../fetch-arm.so . &
             arm_pid=$!
             # 两个都要等：先失败的那个决定结果，但不能让另一个变成孤儿进程
             # 在后台继续吃 CPU。
