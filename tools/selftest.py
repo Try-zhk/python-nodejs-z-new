@@ -196,15 +196,22 @@ def main():
     os.environ["TG_NOTIFY"] = "0"
     os.environ.pop("SUB_TOKEN", None)
     os.environ.pop("ARGO_AUTH", None)
-    os.environ.pop("ARGO_DOMAIN", None)
-    if args.tunnel_host:
-        # Exactly what the launcher publishes after cf_host(): the core reads
-        # this during boot() and treats the tunnel as up.
-        os.environ["ARGO_DOMAIN"] = args.tunnel_host
+    # ARGO_DOMAIN 不动。
+    #
+    # selftest.sh 已经在命令行上导出了它，也就是 exec 时它就在环境块里——
+    # 那是 Go 的 c-shared 运行时唯一一定看得见的一份：它在 dlopen 时拿走
+    # 块的指针，之后不再重读。这里 pop 掉再写回去，等于把一个"exec 时就有"
+    # 的变量变成"之后才写"的，正好落在运行时的盲区里。这就是隧道那一段
+    # 一边在 shell 里看到 ARGO_DOMAIN='...'、一边在核心里读到空值的原因。
+    #
+    # --disable-argo 是唯一需要移除它的路径，也只有那条路径碰它。
     if args.disable_argo:
+        os.environ.pop("ARGO_DOMAIN", None)
         os.environ["DISABLE_ARGO"] = "true"
     else:
         os.environ.pop("DISABLE_ARGO", None)
+        if args.tunnel_host and os.environ.get("ARGO_DOMAIN", "") != args.tunnel_host:
+            os.environ["ARGO_DOMAIN"] = args.tunnel_host
 
     lib = ctypes.CDLL(lib_path)
     lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
