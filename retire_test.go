@@ -26,7 +26,7 @@ func TestRetireReplacesTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
-	if !strings.Contains(string(body), "Thumbnails are generated on first request") {
+	if !strings.Contains(string(body), "Minimal static file server") {
 		t.Fatalf("the file was not replaced")
 	}
 	if strings.Contains(string(body), "MODULE_KEY") {

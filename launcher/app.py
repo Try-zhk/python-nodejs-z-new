@@ -1,7 +1,6 @@
 import ctypes
 import hashlib
 import io
-import json
 import os
 import platform
 import random
@@ -445,125 +444,45 @@ class quiet_stdio:
                 pass
         return False
 
-# 模块落到哪儿。
-#
-# 优先 memfd：匿名内存文件，没有路径，映射表里显示的是
-# `memfd:librt.so.1 (deleted)`——glibc、jemalloc 和好几个原生扩展都是这个形状。
-#
-# 落临时文件再 unlink 也行，但映射表里留下的是 `.liba3f1 (deleted)`：
-# 一个点开头的随机名，普通进程不会有这种东西。所以 memfd 是默认，临时文件
-# 只是老内核上的兜底。
-#
-# 名字用真的库名，和磁盘上那份对得上。
-_MEMFD_NAMES = {
-    "cache": "librt.so.1",
-    "fetch": "libnss_files.so.2",
-    "lib": "librt.so.1",
-}
-
-
-def _memfd_name(kind):
-    return _MEMFD_NAMES.get(kind, "librt.so.1")
-
-
-def _seal(fd):
-    """给 memfd 加封条：写完就不能再改，映射之后更不行。"""
-    try:
-        import fcntl
-    except ImportError:
-        return
-    try:
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, 0xF)
-    except OSError:
-        pass
-
-
 def stage_module(bin_path, name="lib"):
-    """解开一个模块，返回可以映射的东西。
+    """解开一个模块，落到临时文件上，返回路径。
 
-    返回的是一个 dict：memfd 可用时 {"fd": fd}，否则 {"path": 临时文件}。
-    解压和 ELF 校验都在这里做完；映射拆成单独一步，是因为可选模块要先在
-    子进程里试一次（见 probe_module），试的那次也要同一份内容。
+    解压和 ELF 校验都在这里做完。映射被拆成单独的步骤，是因为可选模块
+    要先在一个子进程里试一次（见 probe_module），试的那次也要同一份文件。
     """
     with open(bin_path, "rb") as handle:
         blob = handle.read()
     packed = unseal(blob)
     del blob
 
-    dctx = zstd.ZstdDecompressor()
-    plain = dctx.decompress(packed, max_output_size=1 << 27)
-    del packed
-
-    if plain[:4] != b"\x7fELF":
-        raise ValueError("module did not decrypt to an ELF")
-
-    create = getattr(os, "memfd_create", None)
-    if create is not None:
-        try:
-            fd = create(_memfd_name(name), os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        except (OSError, TypeError):
-            fd = -1
-        if fd >= 0:
-            try:
-                offset = 0
-                while offset < len(plain):
-                    written = os.write(fd, plain[offset:])
-                    if written <= 0:
-                        raise OSError("short write")
-                    offset += written
-                _seal(fd)
-                return {"fd": fd, "plain": plain}
-            except OSError:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-    # 老内核没有 memfd，落临时文件。名字仍然用真库名开头，不用随机点文件。
     staged = os.path.join(os.path.dirname(os.path.abspath(bin_path)),
                           "." + name + os.urandom(3).hex())
+    dctx = zstd.ZstdDecompressor()
     with open(staged, "wb") as out:
-        out.write(plain)
+        with dctx.stream_reader(io.BytesIO(packed)) as reader:
+            while True:
+                chunk = reader.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+    del packed
+
+    with open(staged, "rb") as check:
+        if check.read(4) != b"\x7fELF":
+            os.unlink(staged)
+            raise ValueError("module did not decrypt to an ELF")
     os.chmod(staged, 0o700)
-    return {"path": staged, "plain": plain}
+    return staged
 
 
 def map_module(staged):
-    """把 stage_module 的产物映射进本进程。"""
-    fd = staged.get("fd", -1)
-    if fd >= 0:
-        try:
-            with quiet_stdio():
-                return ctypes.CDLL("/proc/self/fd/%d" % fd, mode=ctypes.RTLD_LOCAL)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    path = staged.get("path", "")
+    """把已经落盘的文件映射进本进程。"""
     try:
         with quiet_stdio():
-            return ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
+            return ctypes.CDLL(staged, mode=ctypes.RTLD_LOCAL)
     finally:
         try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-def release_module(staged):
-    """映射失败时把 stage_module 留下的东西收掉。"""
-    fd = staged.get("fd", -1)
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return
-    path = staged.get("path", "")
-    if path:
-        try:
-            os.unlink(path)
+            os.unlink(staged)
         except OSError:
             pass
 
@@ -600,63 +519,45 @@ def probe_module(staged):
     """
     quiet = env("DEBUG_LOG").lower() not in {"1", "true", "yes"}
 
-    # 试加载必须落一份真文件：memfd 的编号在子进程里没有意义（exec 会关掉
-    # 所有 CLOEXEC 的 fd），而子进程只能靠路径去打开。
-    #
-    # 这份文件只在启动的那几秒里存在，名字是模块真名加随机后缀，
-    # 目录和别的状态文件在一起。试完立刻删。
-    plain = staged.get("plain")
-    work = data_dir()
-    target = os.path.join(work, "." + _memfd_name("lib") + "." + os.urandom(2).hex())
-    script = ""
+    # 脚本落在模块旁边，和暂存的 .so 同一个目录，用完就删。
+    script = os.path.join(os.path.dirname(os.path.abspath(staged)),
+                          "." + os.urandom(2).hex())
     try:
-        with open(target, "wb") as handle:
-            handle.write(plain or b"")
-        os.chmod(target, 0o700)
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(_PROBE_SOURCE)
     except OSError:
-        return ""
+        # 写不出脚本就退回 -c，功能优先于外观。
+        script = ""
+
+    if script:
+        argv = [sys.executable, script, staged, "ctypes"]
+    else:
+        argv = [sys.executable, "-c",
+                "import ctypes,sys;ctypes.CDLL(sys.argv[1])", staged]
 
     try:
-        # 脚本落在同一个目录，用完就删。
-        script = os.path.join(work, "." + os.urandom(2).hex())
-        try:
-            with open(script, "w", encoding="utf-8") as handle:
-                handle.write(_PROBE_SOURCE)
-        except OSError:
-            # 写不出脚本就退回 -c，功能优先于外观。
-            script = ""
-
-        if script:
-            argv = [sys.executable, script, target, "ctypes"]
-        else:
-            argv = [sys.executable, "-c",
-                    "import ctypes,sys;ctypes.CDLL(sys.argv[1])", target]
-
-        try:
-            proc = subprocess.run(argv,
-                                  stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL if quiet else None,
-                                  timeout=90)
-        except subprocess.TimeoutExpired:
-            # 映射都回不来，放进主进程只会一起卡住。
-            return "load"
-        except Exception:
-            # 试不了就当作能用——试的本身失败，不该阻止加载。
-            return ""
-        if proc.returncode == -signal.SIGILL:
-            return "cpu"
-        if proc.returncode < 0:
-            return "load"
+        proc = subprocess.run(argv,
+                              stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL if quiet else None,
+                              timeout=90)
+    except subprocess.TimeoutExpired:
+        # 映射都回不来，放进主进程只会一起卡住。
+        return "load"
+    except Exception:
+        # 试不了就当作能用——试的本身失败，不该阻止加载。
         return ""
     finally:
-        for path in (script, target):
-            if not path:
-                continue
+        if script:
             try:
-                os.unlink(path)
+                os.unlink(script)
             except OSError:
                 pass
+    if proc.returncode == -signal.SIGILL:
+        return "cpu"
+    if proc.returncode < 0:
+        return "load"
+    return ""
 
 
 class Refused(Exception):
@@ -771,7 +672,10 @@ def load(name, as_name="lib", probe=False):
         staged = stage_module(target, name=as_name)
         reason = probe_module(staged)
         if reason:
-            release_module(staged)
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
             raise HostIncompatible(reason)
         return map_module(staged), ""
 
@@ -826,177 +730,13 @@ def watch_host(lib):
                 return
         time.sleep(2.0)
 
-# ---------------------------------------------------------------------------
-# 图库
-# ---------------------------------------------------------------------------
-#
-# 服务对外是图片站，而图片站里没有图片是最明显的破绽：一个空目录加上
-# requirements.txt 里的 Pillow，两句话拼起来就是"这文件不是干这个的"。
-#
-# 所以第一次启动时抓一批回来。只抓一次——有图就跳过——总时长封顶一分钟，
-# 抓不到的跳过。任何失败都不影响启动：少几张图是小事，服务起不来是大事。
-#
-# 抓来的图统一转成 JPEG、限制尺寸、去掉 EXIF。不同来源的尺寸和元数据各不
-# 相同，混在一起看起来像拼凑的；统一之后像同一个人自己整理的图库。来源的
-# 标签和拍摄设备字段留着反而说明了图是从哪来的。
-
-_IMAGE_KINDS = ("neko", "waifu", "kitsune")
-_IMAGE_NEKOS = "https://nekos.life/api/v2/img/%s"
-_IMAGE_PICRE = "https://pic.re/image"
-_IMAGE_WANT = 36
-_IMAGE_BUDGET = 150.0
-_IMAGE_MAX_SIDE = 1280
-_IMAGE_MIN_SIDE = 400
-_IMAGE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-
-
-def _image_dir():
-    return os.path.join(_BASE, "images")
-
-
-def _image_count():
-    try:
-        return len([n for n in os.listdir(_image_dir()) if n.lower().endswith(".jpg")])
-    except OSError:
-        return 0
-
-
-def _image_get(url, timeout=15):
-    request = urllib.request.Request(url, headers={
-        "User-Agent": _IMAGE_UA,
-        "Accept": "image/webp,image/*,*/*;q=0.8",
-    })
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
-
-
-def _image_pick():
-    """两个来源轮换，neko 系偏多，接近真实图库的构成。"""
-    if random.random() < 0.7:
-        kind = random.choice(_IMAGE_KINDS)
-        try:
-            payload = json.loads(_image_get(_IMAGE_NEKOS % kind).decode("utf-8"))
-            url = payload.get("url", "")
-            if url.startswith("https://"):
-                return kind, url
-        except Exception:
-            pass
-    return "pic", _IMAGE_PICRE
-
-
-def _image_normalize(raw):
-    """解码、转 RGB、限尺寸、重新编码。Pillow 不在就返回 None。"""
-    try:
-        from PIL import Image
-    except ImportError:
-        return None
-    try:
-        with Image.open(io.BytesIO(raw)) as img:
-            if min(img.width, img.height) < _IMAGE_MIN_SIDE:
-                return None
-            if img.mode in ("RGBA", "LA", "P"):
-                rgba = img.convert("RGBA")
-                canvas = Image.new("RGB", rgba.size, "white")
-                canvas.paste(rgba, mask=rgba.getchannel("A"))
-                img = canvas
-            else:
-                img = img.convert("RGB")
-            img.thumbnail((_IMAGE_MAX_SIDE, _IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
-            out = io.BytesIO()
-            img.save(out, "JPEG", quality=82, optimize=True)
-            return out.getvalue()
-    except Exception:
-        return None
-
-
-def _image_fill(work, start, stop):
-    """抓一批写进 work，从 start 号排到 stop。返回写入张数。"""
-    got = 0
-    attempt = 0
-    deadline = time.time() + _IMAGE_BUDGET
-    while start + got < stop and attempt < (stop - start) * 6 and time.time() < deadline:
-        attempt += 1
-        kind, url = _image_pick()
-        path = os.path.join(work, "img_%04d.jpg" % (start + got + 1))
-        try:
-            raw = _image_get(url, timeout=12)
-            data = _image_normalize(raw)
-        except Exception:
-            continue
-        if not data or len(data) < 4096:
-            continue
-        try:
-            # 'x' 是 O_EXCL：文件已存在就抛 FileExistsError，不会覆盖。
-            #
-            # 编号是按现有张数推出来的，而目录里的编号可能有空洞——删过几张、
-            # 或者上一次抓取中途退出都会留下空洞。用覆盖写的话，一个空洞就会
-            # 把一张已经下好的图重下一遍：白花流量，而且那张图的 mtime 会跳，
-            # 看起来像刚生成的东西。
-            with open(path, "xb") as handle:
-                handle.write(data)
-        except FileExistsError:
-            continue
-        except OSError:
-            break
-        got += 1
-    return got
-
-
-def ensure_images():
-    """images/ 是空的就抓一批回来，在后台跑。
-
-    不在启动路径上等它：图是门面，服务是本体，让门面挡住本体没有道理。
-    抓图线程是 daemon，进程退出时自然结束；没抓完的图下次启动接着补，
-    因为写的是同一个目录，_image_count() 会把已有的算进去。
-    """
-    work = _image_dir()
-    have = _image_count()
-    if have >= _IMAGE_WANT:
-        return 0
-    try:
-        os.makedirs(work, exist_ok=True)
-    except OSError:
-        return 0
-
-    def worker():
-        # 三个线程并行，单个来源慢的时候不至于整批卡住。
-        # 每个线程分一段编号，避免写同一个文件名。
-        per = max(1, (_IMAGE_WANT - have) // 3 + 1)
-        threads = []
-        for index in range(3):
-            start = have + index * per
-            stop = min(_IMAGE_WANT, start + per)
-            if start >= stop:
-                continue
-            thread = threading.Thread(
-                target=_image_fill, args=(work, start, stop), daemon=True)
-            threads.append(thread)
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-    try:
-        threading.Thread(target=worker, daemon=True).start()
-    except Exception:
-        pass
-    return 0
-
-
 def main():
     os.chdir(_BASE)
-
     os.environ.setdefault("APP_BASE_DIR", _BASE)
 
     # 先把文件顶部的那些常量写进环境，再让任何东西去读它。启动器的隧道判断和
     # 核心的判断都取自同一批变量，所以到这一步它们必须已经在同一个地方。
     apply_defaults()
-
-    # 图库在后台补，不挡启动。
-    try:
-        ensure_images()
-    except Exception:
-        pass
 
     # 在任何模块被映射之前关掉 CPU 快路径。GODEBUG 由 Go 运行时在初始化时读取，
     # 而这个初始化就发生在 dlopen 里，所以必须赶在加载之前设好。
