@@ -16,10 +16,13 @@ package main
 // returns is owned by libc and would dangle if anything later re-set the
 // variable.
 //
-// Returns the length of the value, 0 when the variable is not set at all, and
-// -1 when it is set to the empty string. The three cases are distinct: a scrub
-// produces the empty one, and a caller must not treat it as "never had a
-// value".
+// Returns the length of the value, 0 when the variable is not set at all,
+// -1 when it is set to the empty string, and -2 when the value does not fit
+// in the buffer. The three cases are distinct: a scrub produces the empty
+// one, and a caller must not treat it as "never had a value". The -2 case
+// matters because a full buffer is ambiguous -- a value of exactly cap-1
+// bytes also fills it -- and silently returning a truncated value would hand
+// the caller a corrupted token or profile.
 static int read_env(const char *name, char *buf, int cap) {
 	const char *v = getenv(name);
 	int n;
@@ -37,6 +40,11 @@ static int read_env(const char *name, char *buf, int cap) {
 		buf[n] = v[n];
 	}
 	buf[n] = '\0';
+	if (v[n] != '\0') {
+		// The value runs past the buffer: report truncation instead of
+		// returning the first cap-1 bytes as if they were the value.
+		return -2;
+	}
 	return n;
 }
 */
@@ -66,7 +74,10 @@ func envFromLibc(key string) (string, bool) {
 //
 // The two are not the same thing: a launcher may set a variable to an empty
 // string on purpose, and a scrub turns real values into empty ones. A caller
-// that only wants "is there a usable value" asks envFromLibc.
+// that only wants "is there a usable value" asks envFromLibc. A value longer
+// than the read buffer is also reported as present but unusable: the buffer
+// would hold only a truncated prefix, and a truncated value is worse than
+// none at all.
 func envFromLibcPresent(key string) (string, bool, bool) {
 	if key == "" {
 		return "", false, false
@@ -80,6 +91,12 @@ func envFromLibcPresent(key string) (string, bool, bool) {
 	if n == -1 {
 		return "", false, true
 	}
+	// n == -2 is the "defined, but longer than the buffer" case: the value
+	// exists, but what is in buf is a truncated prefix, not the value, so
+	// it is reported as unusable rather than returned.
+	if n == -2 {
+		return "", false, true
+	}
 	if n <= 0 {
 		return "", false, false
 	}
@@ -88,4 +105,49 @@ func envFromLibcPresent(key string) (string, bool, bool) {
 		return "", false, true
 	}
 	return val, true, true
+}
+
+// envFromLibcTooLong reports whether key's libc value exists but is longer
+// than the read buffer (the -2 case in read_env).
+//
+// envFromLibcPresent reports that case the same way as present-but-empty
+// (both are ("", false, true) -- the L15 contract: an over-long value is
+// present but unusable, never truncated), and snapshotEnv must tell them
+// apart: an empty entry means "scrubbed or deliberately blank", so the
+// remembered value is dropped; an over-long entry means the live value
+// simply does not fit the buffer, so the remembered value stays (G2).
+// The buffer size here must match envFromLibcPresent's, or the two would
+// disagree about what "too long" means.
+func envFromLibcTooLong(key string) bool {
+	if key == "" {
+		return false
+	}
+	ck := C.CString(key)
+	defer C.free(unsafe.Pointer(ck))
+
+	var buf [8192]C.char
+	return C.read_env(ck, &buf[0], C.int(len(buf))) == -2
+}
+
+// setenvLibcOnly writes key=value through libc setenv(3) alone, without
+// touching the Go runtime's copy of the environment -- the exact shape of
+// a launcher's late write after dlopen. os.Setenv updates both views, so
+// it cannot stage a value that exists only in libc.
+//
+// Test support only: a _test.go file cannot import "C" on this toolchain
+// ("use of cgo in test ... not supported", reproduced in a minimal package
+// and already noted in new1_test.go), so the call has to live in a
+// non-test file. No production code calls it; a test that uses it must
+// leave the two views in agreement again (t.Setenv's cleanup unsets the
+// key from both), or later tests that read the same key through the
+// snapshot will see a stale libc value shadowing them.
+func setenvLibcOnly(key, value string) {
+	if key == "" {
+		return
+	}
+	ck := C.CString(key)
+	defer C.free(unsafe.Pointer(ck))
+	cv := C.CString(value)
+	defer C.free(unsafe.Pointer(cv))
+	C.setenv(ck, cv, 1)
 }

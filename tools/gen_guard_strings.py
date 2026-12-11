@@ -74,8 +74,10 @@ PAIRS = [
     # means both are live.
     ("GS_EN_ARGO", "TUNNEL_SECRET"),
     ("GS_EN_ARGO_LEGACY", "ARGO_AUTH"),
+    ("GS_EN_ARGO_DOMAIN", "ARGO_DOMAIN"),
     ("GS_EN_SUB", "ACCESS_TOKEN"),
     ("GS_EN_SUB_LEGACY", "SUB_TOKEN"),
+    ("GS_EN_SUB_PATH", "SUB_PATH"),
     ("GS_EN_TG", "NOTIFY_TOKEN"),
     ("GS_EN_TG_LEGACY", "TG_BOT_TOKEN"),
     ("GS_EN_HOST", "PUBLIC_HOST"),
@@ -83,6 +85,20 @@ PAIRS = [
     ("GS_EN_TUNNEL", "TUNNEL_TOKEN"),
     ("GS_EN_PROXY", "TUNNEL_PROXY"),
     ("GS_EN_LRT", "LRT_TOKEN"),
+    # S-new2 (red round 5): the identity and notify names the first list
+    # missed -- same nine names as the Go list in stealth_linux.go, kept
+    # in step with it. The loader's second pass runs after the core's
+    # scrub, so these are belt-and-braces for a value that arrived
+    # through the environment at all.
+    ("GS_EN_UUID", "UUID"),
+    ("GS_EN_UID", "UID"),
+    ("GS_EN_TUUID", "TUUID"),
+    ("GS_EN_PASSWORD", "PASSWORD"),
+    ("GS_EN_PROXY_PASSWORD", "PROXY_PASSWORD"),
+    ("GS_EN_NOTIFY_CHAT", "NOTIFY_CHAT"),
+    ("GS_EN_TG_CHAT_ID", "TG_CHAT_ID"),
+    ("GS_EN_UDP_MASK_KEY", "UDP_MASK_KEY"),
+    ("GS_EN_HY2_OBFS_PWD", "HY2_OBFS_PWD"),
     # Core ABI symbols, resolved by dlsym after the payload is mapped.
     ("GS_ABI_START", "rt0"),
     ("GS_ABI_STOP", "rt1"),
@@ -93,6 +109,7 @@ PAIRS = [
     # signal than a static page).
     ("GS_LOG_DEBUG", "DEBUG_LOG"),
     ("GS_ENV_HARDEN", "KSRT_HARDEN"),
+    ("GS_ENV_STEALTH", "KSRT_STEALTH"),
     ("GS_ENV_GATE", "KSRT_GATE"),
     ("GS_VAL_OFF", "off"),
     ("GS_VAL_NORMAL", "normal"),

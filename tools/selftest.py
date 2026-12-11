@@ -195,23 +195,52 @@ def main():
     os.environ["HY2_OBFS"] = "false"
     os.environ["TG_NOTIFY"] = "0"
     os.environ.pop("SUB_TOKEN", None)
-    os.environ.pop("ARGO_AUTH", None)
-    # ARGO_DOMAIN 不动。
-    #
-    # selftest.sh 已经在命令行上导出了它，也就是 exec 时它就在环境块里——
-    # 那是 Go 的 c-shared 运行时唯一一定看得见的一份：它在 dlopen 时拿走
-    # 块的指针，之后不再重读。这里 pop 掉再写回去，等于把一个"exec 时就有"
-    # 的变量变成"之后才写"的，正好落在运行时的盲区里。这就是隧道那一段
-    # 一边在 shell 里看到 ARGO_DOMAIN='...'、一边在核心里读到空值的原因。
-    #
-    # --disable-argo 是唯一需要移除它的路径，也只有那条路径碰它。
+    # 注意：这里不要 pop ARGO_AUTH / ARGO_DOMAIN。selftest.sh 每阶段已从
+    # shell 导出它们；pop 后再设会让值只经 setenv 后加进环境，core 的快照
+    # 读不到这种值（CI 第 7 次运行探针已证实：不 pop 的 shell 导出路能过，
+    # pop+设的路报 tunnel_err='off'）。对已存在的键直接 setenv 是原地更
+    # 新，不走 unsetenv，所以下面重设 ARGO_DOMAIN 那行是安全的。
+    if args.tunnel_host:
+        # Exactly what the launcher publishes after cf_host(): the core reads
+        # this during boot() and treats the tunnel as up.
+        os.environ["ARGO_DOMAIN"] = args.tunnel_host
     if args.disable_argo:
-        os.environ.pop("ARGO_DOMAIN", None)
         os.environ["DISABLE_ARGO"] = "true"
     else:
         os.environ.pop("DISABLE_ARGO", None)
-        if args.tunnel_host and os.environ.get("ARGO_DOMAIN", "") != args.tunnel_host:
-            os.environ["ARGO_DOMAIN"] = args.tunnel_host
+
+    if not args.disable_argo and args.tunnel_host:
+        # Fail fast with the cause attached, before the library loads.
+        # The hostname has to reach the core through the environment, and
+        # every later step assumes it did: if it is not visible here, in
+        # this same process, the 30s poll below would only report
+        # "tunnel_up never became true" and hide where the value was lost.
+        # (The value is a fake hostname, not a real tunnel: nothing in this
+        # file talks to Cloudflare, so a failure here is never about
+        # reaching trycloudflare.com -- it is about the value not arriving.)
+        seen = os.environ.get("ARGO_DOMAIN", "")
+        if seen != args.tunnel_host:
+            raise SystemExit(
+                "ARGO_DOMAIN is %r in the test process, expected %r "
+                "(the value never reached the process -- the core cannot "
+                "have read it)" % (seen, args.tunnel_host))
+        try:
+            libc = ctypes.CDLL(None)
+            libc.getenv.argtypes = [ctypes.c_char_p]
+            libc.getenv.restype = ctypes.c_char_p
+            raw = libc.getenv(b"ARGO_DOMAIN")
+            if raw is None or raw.decode("utf-8", "replace") != args.tunnel_host:
+                raise SystemExit(
+                    "ARGO_DOMAIN is not visible through libc getenv "
+                    "(os.environ says %r); relayHost reads it there first"
+                    % seen)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            # The probe itself being unavailable is noise, not the failure:
+            # the core has its own libc read and reports through diag.
+            print("selftest: libc getenv probe unavailable: %s" % exc,
+                  file=sys.stderr)
 
     lib = ctypes.CDLL(lib_path)
     lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
@@ -244,9 +273,20 @@ def main():
                     break
                 time.sleep(0.1)
             if not info.get("tunnel_up"):
+                # Label the discriminator instead of burying it in the
+                # dict: tunnel_err is what separates "the core never saw
+                # a hostname" (absent) from "the tunnel is disabled"
+                # (off) from "the host reported the connector dead"
+                # (a LINK_FAIL reason). The env line says whether the
+                # value even reached this process -- if it did, the loss
+                # is inside the core's read path, not the shell's.
                 raise SystemExit(
-                    "tunnel_up never became true; diag=%r  ARGO_DOMAIN=%r"
-                    % (info, os.environ.get("ARGO_DOMAIN")))
+                    "tunnel_up never became true (phase=quick); "
+                    "tunnel_mode=%r tunnel_err=%r running=%r "
+                    "ARGO_DOMAIN in test process=%r; diag=%r"
+                    % (info.get("tunnel_mode"), info.get("tunnel_err"),
+                       info.get("running"),
+                       os.environ.get("ARGO_DOMAIN"), info))
             if info.get("tunnel_mode") != "quick":
                 raise SystemExit("tunnel_mode is %r, expected quick"
                                  % info.get("tunnel_mode"))

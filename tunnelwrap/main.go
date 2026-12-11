@@ -8,13 +8,13 @@ import "C"
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,9 +76,16 @@ var (
 	// apart from "asked and it went away".
 	started bool
 	quit    chan struct{}
+	// buildInfoOnce guards the build_info gauge registration: see
+	// registerBuildInfoOnce.
+	buildInfoOnce sync.Once
 
 	hostMu   sync.Mutex
 	hostname string
+	// errMu/lastErr hold the last connector error, so the host can learn why
+	// the tunnel died without parsing logs. See app.ExitErrHandler in start().
+	errMu   sync.Mutex
+	lastErr string
 )
 
 // hostPattern matches the quick-tunnel URL cloudflared prints at startup:
@@ -86,20 +93,48 @@ var (
 //	"Your quick Tunnel has been created! Visit it at https://x.trycloudflare.com"
 var hostPattern = regexp.MustCompile(`https://[A-Za-z0-9-]+\.trycloudflare\.com`)
 
+// getenvLive reads a variable through libc getenv, which sees values added
+// with setenv after process start. Go's os.Getenv reads the environ snapshot
+// taken when the runtime started, so it is blind to anything the launcher
+// set with os.environ after exec -- which is exactly how secrets from the
+// startup file arrive (apply_defaults). Without this, a named tunnel
+// configured in the file silently falls back to a quick tunnel: the launcher
+// sees TUNNEL_SECRET (it reads the live environ) and asks for a named
+// tunnel, but this module reads "" and runs --url instead.
+// cgo is already linked (this is a c-shared module), so this costs one call.
+func getenvLive(name string) string {
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	ptr := C.getenv(cname)
+	if ptr == nil {
+		return ""
+	}
+	return C.GoString(ptr)
+}
+
+// getenvAny returns the first non-empty value for name, preferring Go's
+// snapshot and falling back to the live libc environ.
+func getenvAny(name string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(getenvLive(name))
+}
+
 // firstEnv returns the first non-empty value among names.
 //
 // The neutral name is tried before the spelling it replaced, which keeps an
 // older deployment working without documentation repeating both.
 func firstEnv(names ...string) string {
 	for _, name := range names {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := getenvAny(name); v != "" {
 			return v
 		}
 	}
 	return ""
 }
 
-func tunnelToken() string { return firstEnv("TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH") }
+func tunnelToken() string  { return firstEnv("TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH") }
 func tunnelDomain() string { return firstEnv("PUBLIC_HOST", "ARGO_DOMAIN") }
 
 // tunnelProtocol is the transport the connector should use.
@@ -127,10 +162,44 @@ func applyUpstreamProxy() {
 		"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
 		"https_proxy", "http_proxy", "all_proxy",
 	} {
-		if strings.TrimSpace(os.Getenv(key)) == "" {
+		if getenvAny(key) == "" {
 			_ = os.Setenv(key, proxy)
 		}
 	}
+}
+
+// registerBuildInfoOnce registers the build_info gauge with Prometheus
+// exactly once per process.
+//
+// Upstream cloudflared calls metrics.RegisterBuildInfo once, in main()
+// (cmd/cloudflared/main.go:54). Here start() is the per-restart analogue of
+// main(): it runs on every cf_start, and RegisterBuildInfo is
+// prometheus.NewGaugeVec + prometheus.MustRegister (metrics/metrics.go:223),
+// so a second call in the same process panics on the duplicate collector
+// (exit 134, SIGABRT) and takes the whole host down. cf_stop() cannot undo
+// it -- closing the quit channel does not touch the Prometheus registry --
+// so the guard has to be here, not in the stop path.
+//
+// Why sync.Once, not the other two shapes considered:
+//
+//   - init(): would also register once, but it registers at dlopen even when
+//     the tunnel is never started, and it moves a step out of start()'s flow
+//     for no benefit -- nothing else in start() depends on the gauge being
+//     registered earlier. Lazy registration keeps a never-started module
+//     side-effect free.
+//   - check-then-register: Prometheus exposes no "is this collector already
+//     registered" query, so any check would be a second piece of state
+//     shadowing the registry -- that is sync.Once with extra steps and an
+//     extra race.
+//
+// A second start still gets a correct BuildInfo without re-registering:
+// cliutil.GetBuildInfo is a pure struct constructor
+// (cliutil/build_info.go:22) that never reads the gauge, and tunnel.Init is
+// two global assignments (tunnel/cmd.go:280), so repeating it is safe.
+func registerBuildInfoOnce() {
+	buildInfoOnce.Do(func() {
+		metrics.RegisterBuildInfo("embedded", "unknown", "embedded")
+	})
 }
 
 // start runs the tunnel client inside the calling process.
@@ -170,7 +239,7 @@ func start(localURL string) int {
 	hostMu.Unlock()
 
 	_ = os.Setenv("QUIC_GO_DISABLE_ECN", "1")
-	metrics.RegisterBuildInfo("embedded", "unknown", "embedded")
+	registerBuildInfoOnce()
 
 	info := cliutil.GetBuildInfo("embedded", "embedded")
 
@@ -193,6 +262,18 @@ func start(localURL string) int {
 
 	app := &cli.App{Name: "cf", HideHelp: true}
 	app.Commands = tunnel.Commands()
+	// The client runs in-process: its errors must come back as values, never
+	// as an exit. urfave/cli's default ExitErrHandler calls os.Exit(1) when
+	// the command returns an ExitCoder (or a MultiError), and a dead client
+	// takes the whole host down with it -- the launcher's degradation
+	// (failure="start", keep the core) never runs. Record the error instead;
+	// cf_state() already reports "stopped" and the host polls it, and
+	// cf_lasterr() carries the reason.
+	app.ExitErrHandler = func(_ *cli.Context, err error) {
+		errMu.Lock()
+		lastErr = err.Error()
+		errMu.Unlock()
+	}
 	tunnel.Init(info, quitCh)
 
 	// argv carries the mode and the origin, never the token: /proc/<pid>/cmdline
@@ -367,6 +448,17 @@ func cf_host() *C.char {
 	return C.CString(h)
 }
 
+//export cf_lasterr
+func cf_lasterr() *C.char {
+	errMu.Lock()
+	e := lastErr
+	errMu.Unlock()
+	if e == "" {
+		return nil
+	}
+	return C.CString(e)
+}
+
 // --- reachability ---------------------------------------------------------
 //
 // The connector talks to the far end on one TCP port, and a host that filters it
@@ -402,7 +494,7 @@ var edgeProbes = []probeTarget{
 func probe(timeout time.Duration) int {
 	unknown := false
 	for _, target := range edgeProbes {
-		addr := fmt.Sprintf("%s:%d", target.addr, target.port)
+		addr := net.JoinHostPort(target.addr, strconv.Itoa(target.port))
 		conn, err := net.DialTimeout("tcp", addr, timeout)
 		if err == nil {
 			_ = conn.Close()

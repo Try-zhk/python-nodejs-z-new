@@ -119,16 +119,20 @@ CASES = [
     ("tools/gen_guard_strings.py", {"main.yml"}),
     ("tools/publish_pack.py", {"main.yml"}),
 
-    # 要加载 cache-*.bin 才能跑的检查：main.yml 重新包含进来。
+    # 手动工具（文件头写着“手动运行，不进 CI”），但 main.yml 的触发
+    # 规则只排除了 check_*/dump_*，所以改它们仍会触发 main.yml。
     ("tools/audit_disguise.py", {"main.yml"}),
     ("tools/audit_egress.py", {"main.yml"}),
     ("tools/e2e_http.py", {"main.yml"}),
+    # 要加载 cache-*.bin 才能跑的检查：main.yml 重新包含进来。
     ("tools/check_assets.py", {"main.yml"}),
     ("tools/check_disk_secrets.py", {"main.yml"}),
     ("tools/check_memfd.py", {"main.yml"}),
     ("tools/check_no_false_positive.py", {"main.yml"}),
     ("tools/check_recovery.py", {"main.yml"}),
-    ("tools/check_supervisor.py", {"main.yml"}),
+    # check_supervisor.py 已废弃（测的 supervisor 在 12-10 改写里被删了），
+    # 哪个 workflow 都不触发。
+    ("tools/check_supervisor.py", set()),
     ("tools/check_tls_not_rate_limited.py", {"main.yml"}),
     ("tools/check_woff2.py", {"main.yml"}),
 

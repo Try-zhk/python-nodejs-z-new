@@ -85,7 +85,31 @@ func (s *runtimeState) relayHost() string {
 }
 
 // linkFailure 是宿主报告连接器缺失的原因。
+//
+// 像 relayHost 一样先读 libc 再回退到 getEnv。LINK_FAIL 是启动器与核心
+// 之间的运行时信号量，不是用户配置：启动器在隧道 warming 之后写 stopped
+// （Python os.environ / Node process.env，都是 libc setenv），而 Go 的
+// os.Getenv 是 dlopen 时冻结的快照，看不到这次迟写。旧读法（只走 getEnv，
+// 快照优先）下，启动时快照里的 warming 会永远挡住守护后来写的 stopped，
+// 核心就一直公布一个死节点；只有启动时未设 LINK_FAIL（隧道曾正常起来）
+// 时，守护的写入才可见。
+//
+// 只改这一处，不动全局 readEnv：readEnv 既定的优先级（os.Getenv >
+// envOverrides > libc）是用户配置的读取顺序，NEW-1 已确认；LINK_FAIL
+// 不走那条路——它没有别名、没有编译默认值、从不进 .c7，只在启动器和
+// 核心之间传一个实时状态，所以 libc 优先在这里是正确的，relayHost
+// 已是先例（PUBLIC_HOST 也是启动器迟写的运行时值）。
+//
+// 空值按 envFromLibc 的语义当作不存在，回退到快照：启动器只写非空的
+// 原因词（warming/stopped/start/cpu/…），从不 unset 或写空，所以
+// “libc 为空”在这里只意味着“启动器还没写过”，快照仍是最新值。
+// 注意这也意味着：若将来启动器改成用 unset 清除 LINK_FAIL，那次清除
+// 仍会被快照遮住——那需要 envFromLibcPresent 的“缺席即清除”语义，
+// 现在没有这条写路径，不提前改。
 func (s *runtimeState) linkFailure() string {
+	if v, ok := envFromLibc("LINK_FAIL"); ok {
+		return strings.ToLower(strings.TrimSpace(v))
+	}
 	return strings.ToLower(strings.TrimSpace(s.getEnv("LINK_FAIL", "")))
 }
 
@@ -137,6 +161,16 @@ func (s *runtimeState) adoptRelayHost() {
 		if s.tunnelMode == "" {
 			s.tunnelMode = "quick"
 		}
+	}
+	// The link can come back without the domain changing: refreshSubscription
+	// clears tunnelUp when the host reports a hard failure, and if the host
+	// later clears LINK_FAIL nothing here used to set it again -- the
+	// domain-unchanged branch above never ran. A valid host with no hard
+	// failure means the link is up, so restore the flag either way.
+	if !s.tunnelUp {
+		s.tunnelUp = true
+		s.tunnelHost = host
+		s.tunnelErr = ""
 	}
 	s.mu.Unlock()
 }

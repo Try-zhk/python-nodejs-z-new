@@ -1,5 +1,7 @@
 """Disguise consistency audit against the real built core.
 
+手动运行，不进 CI。
+
 This is the script a reviewer would write if they suspected the site was not a
 site. It does not test features -- it tests whether the answers are consistent
 with each other, because inconsistency is what gives a fake away.

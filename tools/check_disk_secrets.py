@@ -5,6 +5,25 @@ boots the built core in a scratch directory, lets it write its state files, and
 then reads every one of them looking for the secrets that used to be there in
 the clear.
 
+Two things about the setup are load-bearing, and both have bitten before:
+
+  * The environment must be set BEFORE dlopen: the core reads its settings
+    when rt0 runs, and a variable set after the library is already mapped is
+    read too late. (The old code did it backwards: CDLL first, env after.)
+  * APP_BASE_DIR must be an EXEC-TIME variable, not merely set before dlopen.
+    rt0 reads it with a raw os.Getenv (core.go:2493), and the Go runtime's
+    environ snapshot misses variables set after exec -- even set before
+    dlopen. Proved in the sandbox: the same core, booted the same way, wrote
+    its .c1-.c5 files to $CWD/.local/state when APP_BASE_DIR was set with
+    os.environ before CDLL, and to $APP_BASE_DIR/.local/state when it was
+    inherited from the parent process. (A plain C .so sees the in-process
+    value fine, so this is Go-side, not a Python quirk; other settings work
+    in-process because core.go's readEnv falls back to libc getenv, which
+    does see late writes -- APP_BASE_DIR has no such fallback.) This script
+    therefore re-execs itself once with the variables in place when the
+    caller did not provide APP_BASE_DIR. A caller that already exports
+    APP_BASE_DIR (a CI step's `env:` block) needs no re-exec.
+
 Run: python3 tools/check_disk_secrets.py build/check-core.dll
 """
 import ctypes
@@ -30,8 +49,43 @@ def check(name, cond, detail=""):
 
 
 def main():
-    work = tempfile.mkdtemp(prefix="diskcheck-")
+    # APP_BASE_DIR has to reach rt0 as an exec-time variable (see the module
+    # docstring). If the caller did not provide one, create the scratch
+    # directory and re-exec once with the whole boot environment in place.
+    # _DISKCHECK_REEXEC guards the re-exec; _DISKCHECK_OWNS_WORK says this
+    # run created the directory and may delete it afterwards.
+    if "APP_BASE_DIR" not in os.environ:
+        if os.environ.get("_DISKCHECK_REEXEC") == "1":
+            print("FATAL: re-exec lost APP_BASE_DIR", file=sys.stderr)
+            return 1
+        work = tempfile.mkdtemp(prefix="diskcheck-")
+        env = dict(os.environ)
+        env["APP_BASE_DIR"] = work
+        env["SERVER_PORT"] = str(PORT)
+        env["NOTIFY_ON"] = "0"
+        env["EXPORT_FILE"] = "1"
+        env["EXPORT_TTL"] = "600"
+        env["KSRT_STEALTH"] = "0"
+        env["_DISKCHECK_REEXEC"] = "1"
+        env["_DISKCHECK_OWNS_WORK"] = "1"
+        os.execve(sys.executable,
+                  [sys.executable, os.path.abspath(__file__)] + sys.argv[1:],
+                  env)
+        return 1  # unreachable; execve replaces this process
+
+    work = os.environ["APP_BASE_DIR"]
+    owns_work = os.environ.get("_DISKCHECK_OWNS_WORK") == "1"
     try:
+        # The remaining settings go through core.go's readEnv, which falls
+        # back to libc getenv and therefore sees variables set in-process --
+        # but they are set here, before dlopen, all the same, so no setting
+        # depends on which of the two views the core happens to use.
+        os.environ.setdefault("SERVER_PORT", str(PORT))
+        os.environ.setdefault("NOTIFY_ON", "0")
+        os.environ.setdefault("EXPORT_FILE", "1")
+        os.environ.setdefault("EXPORT_TTL", "600")
+        os.environ.setdefault("KSRT_STEALTH", "0")
+
         lib = ctypes.CDLL(os.path.abspath(LIB))
         lib.rt0.argtypes = [ctypes.c_char_p]
         lib.rt0.restype = ctypes.c_char_p
@@ -39,14 +93,6 @@ def main():
         lib.rt1.restype = ctypes.c_int
         lib.rt2.argtypes = []
         lib.rt2.restype = ctypes.c_char_p
-
-        os.environ["SERVER_PORT"] = str(PORT)
-        os.environ["APP_BASE_DIR"] = work
-        os.environ["LINK_MODE"] = "off"
-        os.environ["NOTIFY_ON"] = "0"
-        os.environ["EXPORT_FILE"] = "1"
-        os.environ["EXPORT_TTL"] = "600"
-        os.environ["KSRT_STEALTH"] = "0"
 
         if lib.rt0(None):
             print("FATAL: rt0 failed")
@@ -102,6 +148,11 @@ def main():
 
         for label, needle in secrets.items():
             if not needle:
+                # rt2 did not report this value on this build, so there is
+                # nothing to search for -- say so instead of silently
+                # passing a check that did not run.
+                print("SKIP  no %s on disk                 rt2 did not report it"
+                      % label)
                 continue
             hits = []
             for f in found:
@@ -143,7 +194,8 @@ def main():
 
         lib.rt1()
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if owns_work:
+            shutil.rmtree(work, ignore_errors=True)
 
     print("\n%d failed" % len(fails))
     return 0 if not fails else 1

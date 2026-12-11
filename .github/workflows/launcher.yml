@@ -103,3 +103,24 @@ jobs:
         # 留在那里，因为没人会为了改一句注释去翻文件。让它在提交时就失败，
         # 比事后靠人发现要省事。
         run: python3 tools/check_comments_zh.py
+
+      - name: Workflow path filters are consistent
+        # Replays both workflows' `paths` filters against a case table, so a
+        # filter mistake surfaces here instead of shipping a stale artifact
+        # because the wrong workflow ran (or nothing ran). Needs PyYAML,
+        # which lives in tools/requirements-ci.txt, not in
+        # launcher/requirements.txt -- that file is the launcher's runtime
+        # deps, not CI's.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r tools/requirements-ci.txt
+          python3 tools/check_workflow_paths.py
+
+      - name: Every check script is called somewhere
+        # M8 already happened once: eight product checks were listed in the
+        # `paths` filter but no step ever ran them, so they rotted silently.
+        # tools/ci_check_coverage.py scans tools/check_*.py and
+        # tools/check_*.js and fails if any of them is not actually invoked
+        # in main.yml or launcher.yml. A new check script that is not wired
+        # into a step fails here instead of rotting. Stdlib only, no pip.
+        run: python3 tools/ci_check_coverage.py

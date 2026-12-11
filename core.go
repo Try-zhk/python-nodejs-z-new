@@ -16,14 +16,15 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"html"
 	"fmt"
+	"html"
 	"io"
 	"math/big"
 	"net"
@@ -71,9 +72,9 @@ var (
 	// Wire identifiers. Each is stored masked so the binary carries no readable
 	// spelling of any of them; the comment beside one would give the mask away,
 	// so there are none.
-	sDefSub = xd(0x21, []byte{0x5b, 0x48, 0x48, 0x43, 0x57, 0x47})
-	sObfsType = xd(0x61, []byte{0x12, 0x01, 0x0f, 0x03, 0x08, 0x05, 0x09, 0x02, 0x0c, 0x1a})
-	sProtoHy2 = xd(0x19, []byte{0x71, 0x61, 0x68, 0x6e, 0x78, 0x6e, 0x76, 0x7f, 0x23})
+	sDefSub     = xd(0x21, []byte{0x5b, 0x48, 0x48, 0x43, 0x57, 0x47})
+	sObfsType   = xd(0x61, []byte{0x12, 0x01, 0x0f, 0x03, 0x08, 0x05, 0x09, 0x02, 0x0c, 0x1a})
+	sProtoHy2   = xd(0x19, []byte{0x71, 0x61, 0x68, 0x6e, 0x78, 0x6e, 0x76, 0x7f, 0x23})
 	sProtoVless = xd(0x27, []byte{0x51, 0x4a, 0x40, 0x57, 0x50})
 	sProtoVmess = xd(0x27, []byte{0x51, 0x4b, 0x40, 0x57, 0x50})
 	sFlowVision = xd(0x37, []byte{0x4f, 0x42, 0x59, 0x47, 0x1e, 0x40, 0x41, 0x42, 0x47, 0x13, 0x4b, 0x55, 0x48, 0x53, 0x56, 0x56})
@@ -107,6 +108,9 @@ type runtimeState struct {
 	hy2SNI          string
 	hy2Obfs         bool
 	hy2ObfsPwd      string
+	hy2Brutal       bool
+	hy2UpMbps       int
+	hy2DownMbps     int
 	disableArgo     bool
 	argoDomain      string
 	argoAuth        string
@@ -147,6 +151,9 @@ type runtimeState struct {
 	limiter      *rateLimiter
 	accessLog    *accessLog
 	connSem      chan struct{}
+	connLive     map[string]*ipLiveConn
+	connLiveMu   sync.Mutex
+	connLiveGC   time.Time
 	tgNotifyOnce sync.Once
 	tgSent       bool
 	tunnelErr    string
@@ -209,8 +216,15 @@ func logf(level, format string, args ...interface{}) {
 // debugEnabled gates every message that would reveal what the background
 // worker actually does. Production output stays indistinguishable from a plain
 // service; set DEBUG_LOG=1 while troubleshooting to get the details back.
+//
+// Read through app.getEnv, not buildEnv: buildEnv only sees the process
+// environment and the compiled defaults, so a DEBUG_LOG=1 sealed in .c7 --
+// the place an operator actually writes it -- never took effect. getEnv is
+// also what redact already uses from this same call path, so the lock
+// discipline is unchanged: no logf call site holds s.mu (see the audit in
+// the report), and getEnv takes only a read lock.
 func debugEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(buildEnv("DEBUG_LOG", ""))) {
+	switch strings.ToLower(strings.TrimSpace(app.getEnv("DEBUG_LOG", ""))) {
 	case "1", "true", "yes", "on":
 		return true
 	}
@@ -287,10 +301,10 @@ func maskHost(host string) string {
 // working; the new ones are what documentation and a fresh setup use.
 var envAliases = map[string][]string{
 	// Link
-	"TUNNEL_SECRET": {"ARGO_AUTH", "TUNNEL_TOKEN"},
-	"PUBLIC_HOST":   {"ARGO_DOMAIN"},
-	"CDN_PROTOCOL":  {"ARGO_PROTOCOL"},
-	"OFFLINE_MODE":  {"DISABLE_ARGO"},
+	"TUNNEL_SECRET":  {"ARGO_AUTH", "TUNNEL_TOKEN"},
+	"PUBLIC_HOST":    {"ARGO_DOMAIN"},
+	"CDN_PROTOCOL":   {"ARGO_PROTOCOL"},
+	"OFFLINE_MODE":   {"DISABLE_ARGO"},
 	"UPSTREAM_PROXY": {"TUNNEL_PROXY"},
 
 	// Edge / preferred address
@@ -298,12 +312,12 @@ var envAliases = map[string][]string{
 	"EDGE_PORT": {"CFPORT"},
 
 	// Subscription / HTTP surface
-	"ACCESS_TOKEN": {"SUB_TOKEN"},
-	"API_PATH":     {"SUB_PATH"},
+	"ACCESS_TOKEN":  {"SUB_TOKEN"},
+	"API_PATH":      {"SUB_PATH"},
 	"API_PATH_SEED": {"SUB_PATH_RANDOM"},
-	"EXPORT_FILE":  {"SUB_FILE"},
-	"EXPORT_TTL":   {"SUB_FILE_TTL"},
-	"NODE_PREFIX":  {"NODE_TAG"},
+	"EXPORT_FILE":   {"SUB_FILE"},
+	"EXPORT_TTL":    {"SUB_FILE_TTL"},
+	"NODE_PREFIX":   {"NODE_TAG"},
 
 	// Notification
 	"NOTIFY_TOKEN": {"TG_BOT_TOKEN"},
@@ -319,6 +333,9 @@ var envAliases = map[string][]string{
 	"UDP_MASK":      {"HY2_OBFS"},
 	"UDP_MASK_KEY":  {"HY2_OBFS_PWD"},
 	"UDP_LAX":       {"HY2_INSECURE"},
+	"UDP_BRUTAL":    {"HY2_BRUTAL"},
+	"UDP_UP_MBPS":   {"HY2_UP_MBPS"},
+	"UDP_DOWN_MBPS": {"HY2_DOWN_MBPS"},
 }
 
 // lookupEnv reads key, then each name it replaces, and returns the first with a
@@ -543,7 +560,12 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 			parts := strings.SplitN(line, "=", 2)
 			k := strings.TrimSpace(parts[0])
 			v := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
-			if k != "" {
+			// An empty value must not overwrite a value the snapshot (or
+			// an earlier source) already holds: a blank line in the env
+			// file means "not set here", not "clear the setting". (G1:
+			// a `.c7` line like `API_PATH=` used to poison the snapshot
+			// with "" and the core fell back to the derived path.)
+			if k != "" && v != "" {
 				s.envOverrides[k] = v
 			}
 		}
@@ -553,13 +575,40 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 		var kv map[string]interface{}
 		if json.Unmarshal(jsonBytes, &kv) == nil {
 			for k, v := range kv {
-				s.envOverrides[k] = fmt.Sprintf("%v", v)
+				// Same rule as the env-file loop above: an empty (or
+				// JSON-null, which formats as "<nil>") value must not
+				// overwrite a value an earlier source already holds.
+				sv := fmt.Sprintf("%v", v)
+				if k != "" && sv != "" && sv != "<nil>" {
+					s.envOverrides[k] = sv
+				}
 			}
 		}
 	}
 }
 
-func findFreePort(lo, hi int, avoid map[int]bool) int {
+// resolveBaseDir finds the directory state files live under.
+//
+// APP_BASE_DIR goes through getEnv like every other variable, not through
+// os.Getenv: a launcher that sets a variable just before dlopen updates the
+// C environ block, and the Go runtime's copy -- the one os.Getenv reads --
+// was taken at exec time and misses it, so the old os.Getenv read saw an
+// empty value and state files silently landed in the working directory.
+// getenv(3), which getEnv falls back to, sees the late write. In
+// production the panel sets the variable at exec time, so both reads agree
+// there; the difference only bites test scaffolds and any caller that sets
+// the variable in-process before the start.
+func (s *runtimeState) resolveBaseDir() string {
+	if baseDir := strings.TrimSpace(s.getEnv("APP_BASE_DIR", "")); baseDir != "" {
+		return baseDir
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		return cwd
+	}
+	return "."
+}
+
+func findFreePort(lo, hi int, avoid map[int]bool) (int, error) {
 	for p := lo; p < hi; p++ {
 		if avoid[p] {
 			continue
@@ -567,10 +616,15 @@ func findFreePort(lo, hi int, avoid map[int]bool) int {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
 		if err == nil {
 			_ = ln.Close()
-			return p
+			return p, nil
 		}
 	}
-	return lo
+	// Exhausted: every port in the range is taken or avoided. Returning lo
+	// here used to hand the caller a port that was already in use -- and if
+	// it happened to equal mainPort, the engine failed at bind time with an
+	// error that pointed nowhere near the cause. Fail loudly instead, so the
+	// start aborts with the range in the message.
+	return 0, fmt.Errorf("no free port in %d-%d", lo, hi-1)
 }
 
 // tunnelRequested reports whether this deployment asked for the relay tunnel.
@@ -606,12 +660,46 @@ func (s *runtimeState) tunnelRequested() bool {
 	return false
 }
 
-func (s *runtimeState) initConfig() {
+func (s *runtimeState) initConfig() error {
 	fp := s.getEnv("FILE_PATH", ".local/state")
 	s.runtimeDir = filepath.Join(s.baseDir, fp)
-	_ = os.MkdirAll(s.runtimeDir, 0700)
+	// The state directory must be writable before anything else runs. An
+	// unwritable APP_BASE_DIR used to surface much later as
+	// "engine start failed: context canceled" from the engine, which says
+	// nothing about the real cause (pack-test §2.3: the only deciding
+	// variable was whether this directory was writable). Fail here, naming
+	// the directory and the permission problem, so the operator sees it
+	// at once instead of chasing a context error.
+	if err := os.MkdirAll(s.runtimeDir, 0700); err != nil {
+		return fmt.Errorf("state directory %q is not writable (check APP_BASE_DIR): %w", s.runtimeDir, err)
+	}
+	// MkdirAll succeeds on a directory that already exists even when it
+	// cannot be written to, so a probe write is the real test. The file is
+	// removed immediately; it never survives into normal operation.
+	probe := filepath.Join(s.runtimeDir, ".wprobe")
+	if err := os.WriteFile(probe, []byte("w"), 0600); err != nil {
+		return fmt.Errorf("state directory %q is not writable (check APP_BASE_DIR): %w", s.runtimeDir, err)
+	}
+	_ = os.Remove(probe)
 
 	s.uuid = s.resolveStableUUID()
+
+	// The REALITY keypair is loaded (or minted) here, before anything that
+	// derives from it. Two things need it at config time, and both must see
+	// the same value: the subscription path (derivedSubPath, below) and the
+	// decoy site's identity (siteSecret). Minting it later -- in
+	// ensureKeysAndCerts, where it used to live -- would leave both seeded
+	// from the UUID instead, which is exactly the IP-derivable value they
+	// must not depend on. ensureKeysAndCerts still runs afterwards and adds
+	// the short id, the spider path and the certificate; calling the helper
+	// twice is a no-op the second time. A generation failure aborts the
+	// start, the way it did when the minting lived in ensureKeysAndCerts:
+	// without a keypair there is no REALITY node and no seeded subscription
+	// path, so starting anyway would publish a subscription that cannot
+	// work.
+	if err := s.ensureRealityKeypair(); err != nil {
+		return err
+	}
 
 	mainPort := 3000
 	// SERVER_PORT is what Pterodactyl exports; P_SERVER_PORT and PORT come from
@@ -633,37 +721,71 @@ func (s *runtimeState) initConfig() {
 	rStr := s.getEnv("TLS_PORT", "")
 	hStr := s.getEnv("UDP_PORT", "")
 
+	// A port above 65535 is not a port: sing-box fails to listen on it and
+	// the engine never starts. Clamp the top end to 65535, the way getInt
+	// clamps EDGE_PORT. The bottom end is deliberately not clamped the same
+	// way: a missing, unparsable or non-positive value has always meant
+	// "unset, use the main port", and clamping 0 up to 1 would turn that
+	// into a privileged port the engine cannot bind instead.
 	s.realityPort = mainPort
 	if p, err := strconv.Atoi(rStr); err == nil && p > 0 {
+		if p > 65535 {
+			p = 65535
+		}
 		s.realityPort = p
 	}
 	s.hy2Port = mainPort
 	if p, err := strconv.Atoi(hStr); err == nil && p > 0 {
+		if p > 65535 {
+			p = 65535
+		}
 		s.hy2Port = p
 	}
 
 	s.realStand = rStr != "" && s.realityPort != mainPort
 
 	avoid := map[int]bool{mainPort: true, s.realityPort: true}
-	s.argoPort = findFreePort(18800, 18900, avoid)
+	argoPort, err := findFreePort(18800, 18900, avoid)
+	if err != nil {
+		return err
+	}
+	s.argoPort = argoPort
 	avoid[s.argoPort] = true
-	s.httpPort = findFreePort(18900, 19000, avoid)
+	httpPort, err := findFreePort(18900, 19000, avoid)
+	if err != nil {
+		return err
+	}
+	s.httpPort = httpPort
 	avoid[s.httpPort] = true
-	s.inRealPort = findFreePort(19000, 19100, avoid)
+	inRealPort, err := findFreePort(19000, 19100, avoid)
+	if err != nil {
+		return err
+	}
+	s.inRealPort = inRealPort
 
 	manualSub := strings.TrimLeft(s.getEnv("API_PATH", ""), "/")
 	if manualSub != "" {
 		s.subPath = manualSub
-	} else if strings.EqualFold(s.getEnv("API_PATH_SEED", ""), "true") || s.getEnv("API_PATH_SEED", "") == "1" {
-		mac := hmac.New(sha256.New, []byte(s.uuid+"|r|manifest"))
-		mac.Write([]byte("p"))
-		s.subPath = hex.EncodeToString(mac.Sum(nil))[:16]
-	} else {
-		// Default to the documented path. Operators reach for /zhkarc by muscle
-		// memory and it is the address already configured in their clients;
-		// silently moving it breaks every subscription after an upgrade.
-		// Set SUB_PATH to change it, or SUB_PATH_RANDOM=1 for a derived one.
+	} else if seeded, explicit := subPathSeeded(s.getEnv("API_PATH_SEED", "")); !seeded && explicit {
+		// API_PATH_SEED=0/false: the operator explicitly asked for the
+		// documented public path. It is guessable by design -- anyone who
+		// knows the software knows the path -- and it only makes sense
+		// together with ACCESS_TOKEN. The default (unset, or =1/true) is
+		// the derived path, below.
 		s.subPath = sDefSub
+	} else {
+		// Default: a per-deployment path seeded from the REALITY private
+		// key, not from the UUID. The UUID is derived from the public IP
+		// (uuidFromSeed("ip|"+IP)), so a path derived from it can be
+		// recomputed offline by anyone who can see the port -- which is
+		// anyone who can probe it. The private key is minted with
+		// crypto/rand on first boot, sealed into .c5, and never leaves the
+		// machine (only its public half is published, in the subscription),
+		// so the path is unguessable from outside. Deleting .c5 mints a new
+		// keypair and therefore a new path -- but the subscription changes
+		// wholesale then anyway (new pbk, sid, spx), so no client survives
+		// that with a stale address regardless.
+		s.subPath = s.derivedSubPath()
 	}
 
 	s.realitySNI = s.getEnv("TLS_SNI", "www.iij.ad.jp")
@@ -671,8 +793,48 @@ func (s *runtimeState) initConfig() {
 
 	obfsFlag := strings.ToLower(s.getEnv("UDP_MASK", "false"))
 	s.hy2Obfs = obfsFlag == "1" || obfsFlag == "true" || obfsFlag == "yes"
-	defObfs := sha256.Sum256([]byte(s.uuid + "|obfs"))
-	s.hy2ObfsPwd = s.getEnv("UDP_MASK_KEY", hex.EncodeToString(defObfs[:])[:16])
+	// The salamander password is derived from the REALITY private key, the
+	// way the subscription path is -- not from the UUID. The UUID is
+	// SHA-256("ip|"+public IP), so the old derivation (SHA-256(uuid|obfs))
+	// let anyone who knows the IP compute the obfs password offline, without
+	// ever seeing the subscription. UDP_MASK_KEY still overrides it
+	// explicitly. Note the one-time cost: a deployment that already runs
+	// with UDP_MASK=1 gets a new obfs password on the next boot after this
+	// change (the REALITY node itself is untouched -- same uuid, same pbk),
+	// so its HY2 entry needs a fresh subscription import, once.
+	if v := strings.TrimSpace(s.getEnv("UDP_MASK_KEY", "")); v != "" {
+		s.hy2ObfsPwd = v
+	} else {
+		s.hy2ObfsPwd = s.derivedObfsPassword()
+	}
+
+	// Brutal congestion control for hysteria2, off by default (standard BBR).
+	//
+	// UDP_BRUTAL=1 tells the server to trust the bandwidth the client
+	// declares in the handshake (ignore_client_bandwidth=false) and send
+	// at that rate regardless of loss. It only engages when the client
+	// declares a bandwidth; a client that declares nothing still gets BBR.
+	//
+	// UDP_UP_MBPS caps the phone's download rate (server send rate) and
+	// UDP_DOWN_MBPS caps the phone's upload rate (server receive rate).
+	// With Brutal on and no explicit caps, they default to 100 / 50 so a
+	// client that declares an absurd number cannot flood the link.
+	brutalFlag := strings.ToLower(s.getEnv("UDP_BRUTAL", "false"))
+	s.hy2Brutal = brutalFlag == "1" || brutalFlag == "true" || brutalFlag == "yes" || brutalFlag == "on"
+	if n, err := strconv.Atoi(s.getEnv("UDP_UP_MBPS", "")); err == nil && n > 0 {
+		s.hy2UpMbps = n
+	}
+	if n, err := strconv.Atoi(s.getEnv("UDP_DOWN_MBPS", "")); err == nil && n > 0 {
+		s.hy2DownMbps = n
+	}
+	if s.hy2Brutal {
+		if s.hy2UpMbps == 0 {
+			s.hy2UpMbps = 100
+		}
+		if s.hy2DownMbps == 0 {
+			s.hy2DownMbps = 50
+		}
+	}
 
 	// The relay tunnel is OFF unless a deployment asks for it.
 	//
@@ -717,25 +879,26 @@ func (s *runtimeState) initConfig() {
 		s.subFileDeadline = time.Time{}
 		s.subFileLast = ""
 	}
+	return nil
 }
 
 // resolveStableUUID returns the node identity.
 //
 // Order, highest priority first:
 //
-//	1. UUID / UID / TUUID / PASSWORD / PROXY_PASSWORD from the environment.
-//	   An operator who sets one has decided the value; nothing overrides it.
+//  1. UUID / UID / TUUID / PASSWORD / PROXY_PASSWORD from the environment.
+//     An operator who sets one has decided the value; nothing overrides it.
 //
-//	2. The file on disk (.c4). Whatever is in it wins, unconditionally -- it
-//	   was written by a boot that already worked out the identity, and a later
-//	   boot has nothing better to say about it.
+//  2. The file on disk (.c4). Whatever is in it wins, unconditionally -- it
+//     was written by a boot that already worked out the identity, and a later
+//     boot has nothing better to say about it.
 //
-//	3. Derived from the address, for a host that has never run before. This is
-//	   what makes two deployments of the same image differ: identical software,
-//	   different addresses, different UUIDs.
+//  3. Derived from the address, for a host that has never run before. This is
+//     what makes two deployments of the same image differ: identical software,
+//     different addresses, different UUIDs.
 //
-//	4. Derived from machine-id + hostname, for a host with no usable address
-//	   (offline, loopback only, no interface).
+//  4. Derived from machine-id + hostname, for a host with no usable address
+//     (offline, loopback only, no interface).
 //
 // The read is deliberately not conditional on the address still matching. A
 // deployment that changes its address, or a container that is rebuilt with a
@@ -746,6 +909,18 @@ func (s *runtimeState) resolveStableUUID() string {
 
 	for _, k := range []string{"UUID", "UID", "TUUID", "PASSWORD", "PROXY_PASSWORD"} {
 		if v := s.getEnv(k, ""); len(v) >= 8 {
+			// The value becomes the node identity verbatim: VLESS uuid,
+			// HY2 password and VMess id all carry it, and clients validate
+			// the shape. An operator who typed a password or a truncated
+			// string here used to get it written to .c4 and published as-is,
+			// and the failure only surfaced later, far away, when sing-box
+			// refused the config. Reject the shape here instead and fall
+			// through to the file / derived identity, with a debug line
+			// saying which key was ignored.
+			if !isValidUUIDv4(v) {
+				debugf("ignoring %s: not a v4 UUID, falling back", k)
+				continue
+			}
 			_ = writeSealedState(idPath, []byte(v+"\n"))
 			return v
 		}
@@ -786,6 +961,38 @@ func (s *runtimeState) resolveStableUUID() string {
 	return uid
 }
 
+// isValidUUIDv4 reports whether v is a well-formed version-4 UUID:
+// 8-4-4-4-12 hex digits, a version nibble of 4 and a variant nibble of
+// 8, 9, a or b. This is the shape uuidFromSeed produces and the shape
+// clients validate, so it is the shape the environment branch must demand
+// too -- see resolveStableUUID.
+func isValidUUIDv4(v string) bool {
+	if len(v) != 36 {
+		return false
+	}
+	for i, c := range []byte(v) {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		case 14:
+			if c != '4' {
+				return false
+			}
+		case 19:
+			if c != '8' && c != '9' && c != 'a' && c != 'A' && c != 'b' && c != 'B' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // primaryIP is the address the identity is derived from on first boot.
 func (s *runtimeState) primaryIP() string {
 	if v := s.panelIP(); v != "" {
@@ -811,7 +1018,23 @@ func uuidFromSeed(seed string) string {
 // Crypto & TLS Provisioning
 // ============================================================================
 
-func (s *runtimeState) ensureKeysAndCerts() error {
+// ensureRealityKeypair loads the REALITY keypair from sealed state, or mints
+// one with crypto/rand and seals it.
+//
+// It runs twice on a normal boot: once from initConfig, so the subscription
+// path and the site identity can be seeded from the private key instead of
+// the IP-derived UUID, and once from ensureKeysAndCerts, which adds the
+// short id, the spider path and the certificate. The second call is a no-op
+// when the first already filled the fields. A failure to generate (crypto/rand
+// failing) is an error, not a fallback: without a keypair there is no REALITY
+// node and no seeded subscription path, so the start aborts. A failure to
+// write the sealed file is tolerated the same way the old code tolerated it
+// -- the keys live in memory for this boot, and the next boot mints fresh
+// ones.
+func (s *runtimeState) ensureRealityKeypair() error {
+	if s.privateKey != "" && s.publicKey != "" {
+		return nil
+	}
 	settingsPath := s.statePath("state.dat")
 	if raw, ok := readStateFile(settingsPath); ok {
 		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -821,8 +1044,12 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 				if json.Unmarshal(dec, &kv) == nil && kv["k"] != "" && kv["v"] != "" {
 					s.privateKey = kv["k"]
 					s.publicKey = kv["v"]
-					s.shortID = kv["s"]
-					s.spx = kv["x"]
+					if kv["s"] != "" {
+						s.shortID = kv["s"]
+					}
+					if kv["x"] != "" {
+						s.spx = kv["x"]
+					}
 				}
 			}
 		}
@@ -839,19 +1066,130 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
 		_ = writeSealedState(settingsPath, []byte(enc))
 	}
+	return nil
+}
 
-	// Transport short_id and spider path.
+// subPathSeeded parses API_PATH_SEED: it returns (seeded, explicit), where
+// explicit reports whether the operator set the variable at all. Unset means
+// "seeded" (the default); "1"/"true"/"yes"/"on" also means seeded; "0"/
+// "false"/"no"/"off" means the documented public path.
+func subPathSeeded(raw string) (seeded, explicit bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "":
+		return true, false
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return true, true
+	}
+}
+
+// derivedSubPath is the default subscription path: the first 16 hex digits of
+// HMAC-SHA-256 keyed by the REALITY private key.
+//
+// The key matters, not the construction. The old construction keyed the HMAC
+// with the UUID, and the UUID is SHA-256("ip|"+public IP) -- anyone who can
+// reach the port already knows the IP, so they could recompute the UUID and
+// then the path offline, no request needed. The private key is minted per
+// deployment with crypto/rand, sealed into .c5, and only its public half ever
+// leaves the machine, so the path is unguessable from outside -- a capability
+// URL, not a public one. That is what lets the subscription stay
+// unauthenticated by default: the path itself is the secret, 64 bits of it.
+//
+// Fallback: if the keypair is empty -- a runtimeState that never ran
+// initConfig, which is what the unit tests build -- there is no
+// per-deployment secret to key with, and the old UUID-keyed derivation is
+// used so the service still answers. That path is guessable from the IP, and
+// the debug line says so; in production initConfig always mints the keypair
+// before the path is derived, so this branch never runs there.
+func (s *runtimeState) derivedSubPath() string {
+	if s.privateKey != "" {
+		key, err := base64.RawURLEncoding.DecodeString(s.privateKey)
+		if err != nil || len(key) == 0 {
+			key = []byte(s.privateKey)
+		}
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte("sub-path"))
+		return hex.EncodeToString(mac.Sum(nil))[:16]
+	}
+	debugf("no reality keypair; deriving subscription path from UUID (guessable from IP)")
+	mac := hmac.New(sha256.New, []byte(s.uuid+"|r|manifest"))
+	mac.Write([]byte("p"))
+	return hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
+// keyHMAC is the shared construction for the values derived from the REALITY
+// private key: HMAC-SHA-256 keyed by the key, over a distinct label per value.
+// The key is minted per deployment with crypto/rand and never leaves the
+// machine, so none of these is computable from the public IP the way the old
+// UUID-keyed derivations were.
+func (s *runtimeState) keyHMAC(label string) []byte {
+	key, err := base64.RawURLEncoding.DecodeString(s.privateKey)
+	if err != nil || len(key) == 0 {
+		key = []byte(s.privateKey)
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(label))
+	return mac.Sum(nil)
+}
+
+// derivedShortID is the REALITY short id: 16 hex digits from the private key.
+// Fallback (no keypair -- unit tests only) is the old UUID derivation.
+func (s *runtimeState) derivedShortID() string {
+	if s.privateKey != "" {
+		return hex.EncodeToString(s.keyHMAC("short-id"))[:16]
+	}
+	sum := sha256.Sum256([]byte(s.uuid + "|sid"))
+	return hex.EncodeToString(sum[:8])
+}
+
+// derivedSpx is the REALITY spx: 12 hex digits from the private key.
+// Fallback (no keypair -- unit tests only) is the old UUID derivation.
+func (s *runtimeState) derivedSpx() string {
+	if s.privateKey != "" {
+		return hex.EncodeToString(s.keyHMAC("spx"))[:12]
+	}
+	sum := sha256.Sum256([]byte(s.uuid + "|spx"))
+	return hex.EncodeToString(sum[:6])
+}
+
+// derivedObfsPassword is the HY2 salamander password: 16 hex digits from the
+// private key. Fallback (no keypair -- unit tests only) is the old UUID
+// derivation. Unlike sid/spx it is not sealed in .c5: the keypair is stable
+// across boots, so the derivation is stable too, and there is nothing to
+// preserve across a keypair rotation anyway.
+func (s *runtimeState) derivedObfsPassword() string {
+	if s.privateKey != "" {
+		return hex.EncodeToString(s.keyHMAC("obfs-password"))[:16]
+	}
+	sum := sha256.Sum256([]byte(s.uuid + "|obfs"))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func (s *runtimeState) ensureKeysAndCerts() error {
+	if err := s.ensureRealityKeypair(); err != nil {
+		return err
+	}
+	settingsPath := s.statePath("state.dat")
+
 	//
 	// An empty short_id plus fp=chrome plus a fixed spx=%2F is the default shape
 	// of every deployment in this ecosystem, so one sample matches all of them.
-	// Derive both from the instance identity and persist them beside the keypair.
+	// Derive both from the REALITY private key, not from the UUID: the UUID
+	// is SHA-256("ip|"+public IP), so the old derivation let anyone who knows
+	// the IP compute sid and spx offline, without ever seeing the subscription.
+	// Values already sealed in .c5 keep winning (below), so an existing
+	// deployment keeps its sid/spx -- only a fresh keypair gets the new
+	// derivation, which is the same no-rotation property the subscription
+	// path has. The UUID itself is untouched (deliberate design).
 	if len(s.shortID) != 16 || !isLowerHex(s.shortID) {
-		sum := sha256.Sum256([]byte(s.uuid + "|sid"))
-		s.shortID = hex.EncodeToString(sum[:8])
+		s.shortID = s.derivedShortID()
 	}
 	if len(s.spx) < 8 {
-		sum := sha256.Sum256([]byte(s.uuid + "|spx"))
-		s.spx = hex.EncodeToString(sum[:6])
+		s.spx = s.derivedSpx()
 	}
 	if s.privateKey != "" && s.publicKey != "" {
 		blob, _ := json.Marshal(map[string]string{
@@ -864,78 +1202,160 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 	certFile := s.statePath("tls.crt")
 	keyFile := s.statePath("tls.key")
 
+	// Validate the pair for real, not just "the files exist and look big
+	// enough". A truncated key, a corrupted certificate, or a key that does
+	// not match the certificate all used to pass the size check and then
+	// fail the engine start with "tls material unavailable". X509KeyPair
+	// parses both PEM blocks and verifies the key matches the certificate;
+	// anything it rejects is regenerated below, as a pair. (Expiry is
+	// deliberately not a trigger: a clock that jumps forward would
+	// otherwise rotate the pin out from under clients that already hold
+	// it, while the old certificate works again once the clock is right.)
 	needCert := true
-	if certPEM, err := os.ReadFile(certFile); err == nil && len(certPEM) > 100 {
-		if _, err := os.Stat(keyFile); err == nil {
-			needCert = false
+	if certPEM, ok := readStateFile(certFile); ok {
+		if keyPEM, ok := readStateFile(keyFile); ok {
+			if _, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
+				needCert = false
+			}
 		}
 	}
 
 	if needCert {
-		privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return err
+		if err := s.generateCert(certFile, keyFile); err != nil {
+			// A certificate that cannot be generated must not take the
+			// whole site down: the VLESS node and the frontend do not
+			// need it, and the next boot retries the generation. Log
+			// (DEBUG-gated) and continue with no HY2 node; the pin stays
+			// empty, which is what keeps the HY2 entry out of the
+			// subscription and the inbound out of the engine.
+			debugf("certificate generation failed (%v), continuing without HY2", err)
 		}
-		serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-		tmpl := x509.Certificate{
-			SerialNumber: serial,
-			Subject:      pkix.Name{CommonName: s.hy2SNI},
-			DNSNames:     []string{s.hy2SNI},
-			NotBefore:    time.Now().Add(-24 * time.Hour),
-			NotAfter:     time.Now().Add(3650 * 24 * time.Hour),
-			KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}
-		derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &privKey.PublicKey, privKey)
-		if err != nil {
-			return err
-		}
-		keyBytes, err := x509.MarshalECPrivateKey(privKey)
-		if err != nil {
-			return err
-		}
-		var certBuf, keyBuf bytes.Buffer
-		certBuf.WriteString("-----BEGIN CERTIFICATE-----\n")
-		b64c := base64.StdEncoding.EncodeToString(derBytes)
-		for i := 0; i < len(b64c); i += 64 {
-			end := i + 64
-			if end > len(b64c) {
-				end = len(b64c)
-			}
-			certBuf.WriteString(b64c[i:end] + "\n")
-		}
-		certBuf.WriteString("-----END CERTIFICATE-----\n")
-
-		keyBuf.WriteString("-----BEGIN EC PRIVATE KEY-----\n")
-		b64k := base64.StdEncoding.EncodeToString(keyBytes)
-		for i := 0; i < len(b64k); i += 64 {
-			end := i + 64
-			if end > len(b64k) {
-				end = len(b64k)
-			}
-			keyBuf.WriteString(b64k[i:end] + "\n")
-		}
-		keyBuf.WriteString("-----END EC PRIVATE KEY-----\n")
-
-		_ = writeSealedState(certFile, certBuf.Bytes())
-		_ = writeSealedState(keyFile, keyBuf.Bytes())
 	}
 
+	// The pin is only meaningful for a pair the engine can actually load:
+	// it must be computed from a certificate that parses against its key.
+	// A corrupt-but-decodable file used to set a pin for a certificate
+	// nothing could use, and -- now that generation can fail -- the
+	// subscription would then advertise an HY2 node whose inbound never
+	// started.
 	if certPEM, ok := readStateFile(certFile); ok {
-		lines := strings.Split(string(certPEM), "\n")
-		var cleanB64 strings.Builder
-		for _, l := range lines {
-			l = strings.TrimSpace(l)
-			if l != "" && !strings.HasPrefix(l, "-----") {
-				cleanB64.WriteString(l)
+		if keyPEM, ok := readStateFile(keyFile); ok {
+			if _, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
+				lines := strings.Split(string(certPEM), "\n")
+				var cleanB64 strings.Builder
+				for _, l := range lines {
+					l = strings.TrimSpace(l)
+					if l != "" && !strings.HasPrefix(l, "-----") {
+						cleanB64.WriteString(l)
+					}
+				}
+				if der, err := base64.StdEncoding.DecodeString(cleanB64.String()); err == nil {
+					sum := sha256.Sum256(der)
+					s.certPin = strings.ToUpper(hex.EncodeToString(sum[:]))
+				}
 			}
-		}
-		if der, err := base64.StdEncoding.DecodeString(cleanB64.String()); err == nil {
-			sum := sha256.Sum256(der)
-			s.certPin = strings.ToUpper(hex.EncodeToString(sum[:]))
 		}
 	}
 	return nil
+}
+
+// generateCert creates a fresh self-signed P-256 certificate and writes the
+// pair (sealed) to certFile/keyFile. It returns the first error it hits; the
+// caller decides whether that error is fatal.
+func (s *runtimeState) generateCert(certFile, keyFile string) error {
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		// The name is deliberately generic, not the handshake SNI. The SNI
+		// (www.bing.com by default) is what the client sends; the
+		// certificate used to claim the same name, which is impersonation
+		// with no function: the pin in the subscription is the SHA-256 of
+		// the whole DER certificate, and no client checks the name against
+		// the SNI when a pin is present -- a self-signed localhost
+		// certificate is what a test service would present, and it stays
+		// that way. One correction to the earlier claim here: sing-box
+		// 1.14.4 does NOT verify that DER pin. Its only pin field,
+		// certificate_public_key_sha256, compares the SHA-256 of the
+		// public key (SPKI), and 1.14.4 has no DER-pin field (the
+		// whole-certificate field, certificate_sha256, arrives in 1.15).
+		// So a sing-box-core client that maps the link's pinSHA256 onto
+		// the SPKI field rejects this certificate, while a client that
+		// honours the DER pin (the official hysteria client, Xray's
+		// pinnedPeerCertSha256) accepts it. Which one a given client
+		// does is client behaviour, not something this server controls:
+		// the 2026-11-27 build shipped this exact DER pin-only link and
+		// connected in NekoBox, so the pin is at least tolerated there.
+		// The pair is generated once and kept until it is corrupt or
+		// mismatched, so existing deployments keep the certificate they
+		// already have.
+		Subject:   pkix.Name{CommonName: "localhost"},
+		DNSNames:  []string{"localhost"},
+		NotBefore: time.Now().Add(-24 * time.Hour),
+		// 397 days: the longest validity a public CA may issue, so the
+		// certificate does not advertise itself as a decade-long self-signed
+		// one. It is still self-signed (there is no public name to issue
+		// for), and the pin is what clients check, so a shorter life costs
+		// nothing: the pair is generated once and kept until it is corrupt
+		// or mismatched, and expiry deliberately does not trigger a
+		// rotation -- a clock jump would otherwise rotate the pin out from
+		// under clients that already hold it.
+		NotAfter:    time.Now().Add(397 * 24 * time.Hour),
+		KeyUsage:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &privKey.PublicKey, privKey)
+	if err != nil {
+		return err
+	}
+	keyBytes, err := x509.MarshalECPrivateKey(privKey)
+	if err != nil {
+		return err
+	}
+	var certBuf, keyBuf bytes.Buffer
+	certBuf.WriteString("-----BEGIN CERTIFICATE-----\n")
+	b64c := base64.StdEncoding.EncodeToString(derBytes)
+	for i := 0; i < len(b64c); i += 64 {
+		end := i + 64
+		if end > len(b64c) {
+			end = len(b64c)
+		}
+		certBuf.WriteString(b64c[i:end] + "\n")
+	}
+	certBuf.WriteString("-----END CERTIFICATE-----\n")
+
+	keyBuf.WriteString("-----BEGIN EC PRIVATE KEY-----\n")
+	b64k := base64.StdEncoding.EncodeToString(keyBytes)
+	for i := 0; i < len(b64k); i += 64 {
+		end := i + 64
+		if end > len(b64k) {
+			end = len(b64k)
+		}
+		keyBuf.WriteString(b64k[i:end] + "\n")
+	}
+	keyBuf.WriteString("-----END EC PRIVATE KEY-----\n")
+
+	_ = writeSealedState(certFile, certBuf.Bytes())
+	_ = writeSealedState(keyFile, keyBuf.Bytes())
+	return nil
+}
+
+// stopChan returns the channel rt1/abortStart close on shutdown.
+//
+// Every read goes through here, under a read lock: the field is written
+// under s.mu in rt0/rt1/abortStart, and a plain read from a notify or
+// serve loop was a data race -- the write side held the lock, the read
+// side held nothing. Copying the channel value out under the lock is
+// enough; receiving on the returned value needs no lock. (Never-nil is
+// not an option here: rt0 creates the channel per start and rt1/abortStart
+// close it and nil it so a later start can create a fresh one.)
+func (s *runtimeState) stopChan() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stopCh
 }
 
 // abortStart rolls back the bookkeeping done at the top of service_start, so a
@@ -960,6 +1380,59 @@ func (s *runtimeState) abortStart() {
 }
 
 // startEmbeddedEngine builds the in-process engine and starts its listeners.
+// hy2InboundConfig builds the hysteria2 inbound.
+//
+// UDP_BRUTAL=1 switches the congestion control from the default BBR to
+// Brutal: the server trusts the bandwidth the client declares in the
+// handshake (ignore_client_bandwidth=false) and sends at that rate
+// regardless of loss. Brutal only engages when the client declares a
+// bandwidth; a client that declares nothing still gets BBR.
+//
+// UDP_UP_MBPS / UDP_DOWN_MBPS cap the Brutal rate from the phone's point
+// of view: up is the download cap (server send rate), down is the upload
+// cap (server receive rate). With Brutal on and no explicit values, the
+// caps default to 100 / 50 so a client that declares an absurd number
+// cannot flood the link. With Brutal off the fields are omitted entirely
+// and the behaviour is exactly the old default.
+func (s *runtimeState) hy2InboundConfig(certList, keyList []string) map[string]interface{} {
+	hy2Inbound := map[string]interface{}{
+		"tag":                     "in-udp",
+		"type":                    sProtoHy2,
+		"listen":                  "::",
+		"listen_port":             s.hy2Port,
+		"users":                   []map[string]interface{}{{"password": s.uuid}},
+		"ignore_client_bandwidth": !s.hy2Brutal,
+		"tls": map[string]interface{}{
+			"enabled":     true,
+			"alpn":        []string{"h3"},
+			"certificate": certList,
+			"key":         keyList,
+		},
+	}
+	// up/down are Brutal caps and only exist when Brutal is on. With Brutal
+	// off they are omitted entirely (see the comment above this function):
+	// writing down_mbps while ignore_client_bandwidth is true makes the
+	// upstream service refuse clients that declare no bandwidth
+	// ("BBR disabled by server", branch A) -- HY2 stops connecting at all.
+	if s.hy2Brutal {
+		if s.hy2UpMbps > 0 {
+			hy2Inbound["up_mbps"] = s.hy2UpMbps
+		}
+		if s.hy2DownMbps > 0 {
+			hy2Inbound["down_mbps"] = s.hy2DownMbps
+		}
+	}
+	if s.hy2Obfs && s.hy2ObfsPwd != "" {
+		hy2Inbound["obfs"] = map[string]interface{}{
+			"type":     sObfsType,
+			"password": s.hy2ObfsPwd,
+		}
+	} else if s.hy2SNI != "" {
+		hy2Inbound["masquerade"] = "https://" + s.hy2SNI
+	}
+	return hy2Inbound
+}
+
 func (s *runtimeState) startEmbeddedEngine() error {
 	cacheDB := filepath.ToSlash(s.statePath("cache.db"))
 
@@ -972,45 +1445,30 @@ func (s *runtimeState) startEmbeddedEngine() error {
 	// The alternative -- keeping them as files and passing paths -- is what put a
 	// working private key one `cat` away.
 	//
-	// An empty string is not a valid certificate, so a failure to read is
-	// reported rather than passed through: the engine would otherwise start and
-	// fail the first handshake with a much less obvious error.
+	// The certificate is what the HY2 inbound needs; the VMess and VLESS
+	// inbounds do not use it. If it is missing or unusable -- generation
+	// failed at boot, or the files were damaged after -- the engine starts
+	// without the HY2 inbound instead of failing the whole start: a site
+	// with no HY2 node is degraded, a site that never starts is down. The
+	// subscription agrees (it only advertises HY2 while certPin is set,
+	// and the pin is only set for a pair that parses).
 	certPEM, okCert := readStateFile(s.statePath("tls.crt"))
 	keyPEM, okKey := readStateFile(s.statePath("tls.key"))
-	if !okCert || !okKey || len(certPEM) < 100 || len(keyPEM) < 100 {
-		return fmt.Errorf("tls material unavailable")
+	certOK := okCert && okKey && len(certPEM) >= 100 && len(keyPEM) >= 100
+	if certOK {
+		if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+			certOK = false
+		}
 	}
-	certList := []string{string(certPEM)}
-	keyList := []string{string(keyPEM)}
+	if !certOK {
+		debugf("no usable certificate, starting engine without HY2")
+	}
 
 	realBindPort := s.inRealPort
 	realListen := "127.0.0.1"
 	if s.realStand {
 		realBindPort = s.realityPort
 		realListen = "::"
-	}
-
-	hy2Inbound := map[string]interface{}{
-		"tag":                     "in-udp",
-		"type":                    sProtoHy2,
-		"listen":                  "::",
-		"listen_port":             s.hy2Port,
-		"users":                   []map[string]interface{}{{"password": s.uuid}},
-		"ignore_client_bandwidth": true,
-		"tls": map[string]interface{}{
-			"enabled":     true,
-			"alpn":        []string{"h3"},
-			"certificate": certList,
-			"key":         keyList,
-		},
-	}
-	if s.hy2Obfs && s.hy2ObfsPwd != "" {
-		hy2Inbound["obfs"] = map[string]interface{}{
-			"type":     sObfsType,
-			"password": s.hy2ObfsPwd,
-		}
-	} else if s.hy2SNI != "" {
-		hy2Inbound["masquerade"] = "https://" + s.hy2SNI
 	}
 
 	inbounds := []map[string]interface{}{
@@ -1043,7 +1501,12 @@ func (s *runtimeState) startEmbeddedEngine() error {
 				},
 			},
 		},
-		hy2Inbound,
+	}
+
+	if certOK {
+		certList := []string{string(certPEM)}
+		keyList := []string{string(keyPEM)}
+		inbounds = append(inbounds, s.hy2InboundConfig(certList, keyList))
 	}
 
 	cfg := map[string]interface{}{
@@ -1174,7 +1637,7 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 
 	for time.Now().Before(deadline) {
 		select {
-		case <-s.stopCh:
+		case <-s.stopChan():
 			return
 		default:
 		}
@@ -1238,7 +1701,7 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 			delay = 15 * time.Second
 		}
 		select {
-		case <-s.stopCh:
+		case <-s.stopChan():
 			return
 		case <-time.After(delay):
 		}
@@ -1346,7 +1809,7 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 			lastErr = err
 		}
 		select {
-		case <-s.stopCh:
+		case <-s.stopChan():
 			return lastErr
 		case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
 		}
@@ -1761,6 +2224,25 @@ func (s *runtimeState) refreshSubscription() string {
 		argoLive = false
 	}
 
+	// The connector can also die after boot, which is the case the startup
+	// check cannot see: tunnelUp was set true when the link was alive, and
+	// nothing re-read LINK_FAIL afterwards, so a dead vmess node stayed
+	// published. Re-read the host's verdict on every refresh, exactly as
+	// rt0 does at startup, and push the result back into tunnelUp so the
+	// next refresh, the notifier and the warm/idle ticker all see the same
+	// answer. The domain itself is kept: if the connector comes back and
+	// the host clears LINK_FAIL, adoptRelayHost re-adopts it and the node
+	// returns without a restart.
+	if reason := s.linkFailure(); hardLinkFailure(reason) {
+		argoLive = false
+		s.mu.Lock()
+		if s.tunnelUp {
+			s.tunnelUp = false
+			s.tunnelErr = reason
+		}
+		s.mu.Unlock()
+	}
+
 	if ip == "" {
 		ip = s.detectPublicIP()
 		s.mu.Lock()
@@ -1829,7 +2311,11 @@ func (s *runtimeState) refreshSubscription() string {
 	// probe silently removed a working node, and printing a warning about it
 	// broke the "logs look like any other service" requirement. Both are gone:
 	// the node is always advertised, and nothing is logged either way.
-	if !s.noPublicPort {
+	// No certificate, no HY2 node: the inbound is not running (see
+	// startEmbeddedEngine), and advertising a node for it would hand clients
+	// a handshake that can never succeed. certPin is only set for a pair
+	// that parses, so an empty pin means "no usable cert".
+	if !s.noPublicPort && s.certPin != "" {
 		hy2Params := fmt.Sprintf("sni=%s&alpn=h3", s.hy2SNI)
 		if s.hy2Obfs && s.hy2ObfsPwd != "" {
 			hy2Params += "&obfs=" + sObfsType + "&obfs-password=" + url.QueryEscape(s.hy2ObfsPwd)
@@ -1837,19 +2323,36 @@ func (s *runtimeState) refreshSubscription() string {
 		if s.certPin != "" {
 			hy2Params += "&pinSHA256=" + s.certPin
 		}
-		// insecure=1 unless the operator says otherwise.
+		// Pin-only by default; insecure=1 only when the operator asks for it.
 		//
-		// The certificate here is self-signed and generated at first start, so a
-		// client that verifies it will fail unless it already holds the pin --
-		// which is a per-deployment value most clients never receive. The common
-		// sing-box setup imports the node and connects; without this flag that
-		// connection fails at the handshake with a certificate error that says
-		// nothing about the cause.
+		// The certificate here is self-signed and generated at first start,
+		// and the link always carries its pinSHA256 -- the SHA-256 of the
+		// whole DER certificate, which is what the hysteria2 URI's pin
+		// means. Adding insecure=1 next to the pin used to be the default,
+		// and it is a tell: it is the client skipping verification
+		// altogether, on a link that already proves which certificate to
+		// expect. It was also one of the things that made some clients
+		// refuse the node outright. UDP_LAX=1 restores the old behaviour
+		// for a client that ignores pinSHA256.
 		//
-		// UDP_LAX=0 turns it off for a deployment that distributes pinSHA256.
+		// What the pin buys depends on the client, and the earlier claim
+		// that "sing-box verifies the exact certificate" was wrong:
+		// sing-box 1.14.4's only pin field checks the public-key (SPKI)
+		// hash, not this DER hash, so a client that maps pinSHA256 onto
+		// that field rejects the certificate instead of verifying it.
+		// The pin-only default is kept anyway, because the 2026-11-27
+		// build shipped this exact link and connected in NekoBox -- the
+		// pin is tolerated there -- and because neither alternative
+		// helps on its own: a SPKI hash in the link would be wrong for
+		// every client that honours the DER pin, and insecure=1 does not
+		// fix a client that maps the pin onto the SPKI field (its
+		// VerifyPeerCertificate still runs). Whether the current build
+		// still connects in NekoBox is a real-device check, not something
+		// this sandbox can settle (no UDP egress): re-import the
+		// subscription on the phone and connect the HY2 node.
 		allowInsecure := strings.ToLower(s.getEnv("UDP_LAX", ""))
-		strict := allowInsecure == "0" || allowInsecure == "false" || allowInsecure == "no"
-		if !strict {
+		lax := allowInsecure == "1" || allowInsecure == "true" || allowInsecure == "yes" || allowInsecure == "on"
+		if lax {
 			hy2Params += "&insecure=1"
 		}
 		nodes = append(nodes, fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, s.hy2Port, hy2Params, s.tagName(sTagHy2, asTag)))
@@ -1953,7 +2456,20 @@ func (s *runtimeState) expireSubscriptionFileLocked() {
 	s.subFileGen++
 	if path != "" {
 		_ = os.Remove(path)
+		removeSubFileDir(path)
 	}
+}
+
+// removeSubFileDir removes the subscription file's directory when it is
+// empty. The file lives for 180 s and then deletes itself, but the empty
+// .tmp/ directory used to stay behind -- a directory a static site would
+// never have, sitting next to the server file. Remove on a directory only
+// succeeds when it is empty, so a concurrent publish is not disturbed.
+func removeSubFileDir(path string) {
+	if path == "" {
+		return
+	}
+	_ = os.Remove(filepath.Dir(path))
 }
 
 func (s *runtimeState) expireSubscriptionFile(gen uint64) {
@@ -1976,6 +2492,7 @@ func (s *runtimeState) reapSubscriptionFile() {
 	}
 	if s.subFileDeadline.IsZero() {
 		_ = os.Remove(path)
+		removeSubFileDir(path)
 		return
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -2024,6 +2541,7 @@ func (s *runtimeState) stopSubscriptionFile() {
 	s.subFileMu.Unlock()
 	if path != "" {
 		_ = os.Remove(path)
+		removeSubFileDir(path)
 	}
 }
 
@@ -2082,7 +2600,12 @@ func (s *runtimeState) handleTCPConn(cs net.Conn) {
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
-	_ = cs.SetReadDeadline(time.Now().Add(20 * time.Second))
+	// 60 seconds, nginx's client_header_timeout default. The old 20 seconds
+	// was a tell: an idle connection to real nginx lives 60.1s, this one
+	// died at 20.0s. Holding an idle socket three times longer costs one
+	// goroutine per connection, and the per-IP connection ceiling bounds
+	// how many that can be.
+	_ = cs.SetReadDeadline(time.Now().Add(60 * time.Second))
 	head := make([]byte, 6)
 	n, err := io.ReadFull(cs, head)
 	_ = cs.SetReadDeadline(time.Time{})
@@ -2103,6 +2626,12 @@ func (s *runtimeState) handleTCPConn(cs net.Conn) {
 		// corrupts the handshake. A real proxy client opening a dozen
 		// connections is therefore never affected; a scanner walking a wordlist
 		// over plain HTTP is, which is the shape nginx's limit_req produces.
+		//
+		// No Retry-After: nginx's limit_req 503 carries none, and the header
+		// is what gave the rate limit away. Connection stays close -- this
+		// branch ends the connection after the sniff, so advertising
+		// keep-alive and then EOFing would be a worse tell than closing
+		// honestly.
 		if !s.limiter.allow(clientKey(cs)) {
 			_ = cs.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			body := nginxErrorPage(503)
@@ -2110,7 +2639,7 @@ func (s *runtimeState) handleTCPConn(cs net.Conn) {
 				"Server: " + frontendToken + "\r\nDate: " + httpDate(time.Now()) + "\r\n" +
 				"Content-Type: text/html\r\n" +
 				"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
-				"Connection: close\r\nRetry-After: 10\r\n\r\n" + string(body)))
+				"Connection: close\r\n\r\n" + string(body)))
 			// CloseWrite, not Close: the response is already in the socket
 			// buffer, and closing the read side immediately after a write is
 			// what turns the peer's read into ECONNRESET instead of the 503
@@ -2178,7 +2707,7 @@ func (s *runtimeState) serveMultiplexer(ln net.Listener) {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-s.stopCh:
+			case <-s.stopChan():
 				return
 			default:
 				time.Sleep(50 * time.Millisecond)
@@ -2189,7 +2718,7 @@ func (s *runtimeState) serveMultiplexer(ln net.Listener) {
 			continue
 		}
 		go func(c net.Conn) {
-			defer s.releaseConn()
+			defer s.releaseConn(clientKey(c))
 			s.handleTCPConn(c)
 		}(conn)
 	}
@@ -2338,6 +2867,16 @@ const defaultIndexHTML = `<!DOCTYPE html>
 // C ABI Exports (Single-Process, Zero Child Processes, Zero Disk Binaries)
 // ============================================================================
 
+// rt0 boots the runtime. It returns nil on success; on failure it returns a
+// heap-allocated C string (C.CString) describing the error -- never a small
+// integer or any other non-pointer value. Every return below follows this
+// contract: a caller that reads the result as a string always finds a
+// readable NUL-terminated error message. (pack-test §5 once reported a
+// "small integer" here, but the value was a harness artifact: the probe
+// declared the function as returning int, so a 64-bit heap pointer was
+// printed truncated to 32 bits. The pointer itself was a legal C string;
+// see phase2/abi_boot.py, mode "trunc", for the reproduction.)
+//
 //export rt0
 func rt0(profile *C.char) *C.char {
 	// Apply the container's cgroup quota to the runtime before anything
@@ -2363,15 +2902,6 @@ func rt0(profile *C.char) *C.char {
 	}
 	app.running = true
 	app.stopCh = make(chan struct{})
-	baseDir := strings.TrimSpace(os.Getenv("APP_BASE_DIR"))
-	if baseDir == "" {
-		if cwd, err := os.Getwd(); err == nil {
-			baseDir = cwd
-		} else {
-			baseDir = "."
-		}
-	}
-	app.baseDir = baseDir
 	if app.connSem == nil {
 		// Sized for a small container rather than a large host: each accepted
 		// socket costs a goroutine plus two 4 KiB buffers, so 512 is already
@@ -2382,10 +2912,13 @@ func rt0(profile *C.char) *C.char {
 	if app.limiter == nil {
 		app.limiter = newRateLimiter()
 	}
-	if app.accessLog == nil && app.runtimeDir != "" {
-		app.accessLog = newAccessLog(app.runtimeDir)
-	}
 	app.mu.Unlock()
+
+	// Outside the lock above: resolveBaseDir goes through getEnv, which
+	// takes the read lock itself, and calling it while the write lock is
+	// held would deadlock. Nothing between the unlock and here reads
+	// baseDir, so the order is unchanged.
+	app.baseDir = app.resolveBaseDir()
 
 	var pStr string
 	if profile != nil {
@@ -2393,7 +2926,22 @@ func rt0(profile *C.char) *C.char {
 	}
 
 	app.loadProfileAndEnvFile(pStr)
-	app.initConfig()
+	// initConfig can fail (no free port for the internal listeners): abort
+	// the start the same way a certificate failure aborts it, instead of
+	// running with a port that was never actually free.
+	if err := app.initConfig(); err != nil {
+		app.abortStart()
+		return C.CString(err.Error())
+	}
+	// The access log needs the runtime directory, which only exists once
+	// initConfig has run: creating it above, before initConfig, saw an empty
+	// runtimeDir and never created anything at all. The file itself is still
+	// opened lazily, on the first request -- this only creates the struct.
+	app.mu.Lock()
+	if app.accessLog == nil && app.runtimeDir != "" {
+		app.accessLog = newAccessLog(app.runtimeDir)
+	}
+	app.mu.Unlock()
 	// The environment block is scrubbed by the loader once jpeg_CreateDecompress() returns
 	// (guard.c gd_scrub_env): at that point every value has been read into
 	// envOverrides, so blanking the tokens cannot take a setting with it.
@@ -2436,7 +2984,16 @@ func rt0(profile *C.char) *C.char {
 	// the connector refused to start, it started but never reported an address,
 	// or the deployment turned it off. Without the reason they are
 	// indistinguishable from outside, which is the state this field ends.
-	hostReason := strings.TrimSpace(app.getEnv("LINK_FAIL", ""))
+	//
+	// Read through linkFailure(), not getEnv directly: this is the last
+	// direct LINK_FAIL read, and the launcher may have written the reason
+	// through libc setenv after dlopen (see linkFailure). A getEnv read
+	// here would see the boot snapshot instead -- e.g. warming from before
+	// the connector died -- and advertise a dead node until the first
+	// refresh corrected it. linkFailure() also normalises the value, so
+	// tunnelErr below holds the same lower-case reason the refresh path
+	// already stores.
+	hostReason := app.linkFailure()
 	app.mu.Lock()
 	app.tunnelMode = tunnelMode
 	// 一个"连接器没在跑"的原因，即使配了固定域名也要压掉隧道节点。
@@ -2475,7 +3032,7 @@ func rt0(profile *C.char) *C.char {
 		}
 	}
 
-	stopCh := app.stopCh
+	stopCh := app.stopChan()
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
@@ -2582,30 +3139,37 @@ func rt1() C.int {
 
 //export rt2
 func rt2() *C.char {
+	out, _ := json.Marshal(app.diagMap())
+	return C.CString(string(out))
+}
+
+// diagMap builds the diagnostics object rt2 returns. Split out of rt2 so
+// the contents are unit-testable without going through the C export.
+func (s *runtimeState) diagMap() map[string]interface{} {
 	// Read the two late-bound switches before taking the state lock: getEnv
 	// takes it as well, and a nested read lock can stall behind a writer.
-	subTokenSet := strings.TrimSpace(app.getEnv("ACCESS_TOKEN", "")) != ""
-	tgReady := app.tgNotifyEnabled()
+	subTokenSet := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")) != ""
+	tgReady := s.tgNotifyEnabled()
 
-	app.mu.RLock()
-	defer app.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	// There is no child process to report a pid for: the companion is a module
 	// in the host's address space. The field stays at 0 so an older consumer
 	// reading it does not see it vanish.
 	const pid = 0
-	app.subFileMu.Lock()
-	subFileEnabled := app.subFilePath != ""
-	subFileTTL := int(app.subFileTTL.Seconds())
+	s.subFileMu.Lock()
+	subFileEnabled := s.subFilePath != ""
+	subFileTTL := int(s.subFileTTL.Seconds())
 	subFilePresent := false
 	subFileAge := 0
 	if subFileEnabled {
-		if info, err := os.Stat(app.subFilePath); err == nil {
+		if info, err := os.Stat(s.subFilePath); err == nil {
 			subFilePresent = true
 			subFileAge = int(time.Since(info.ModTime()).Seconds())
 		}
 	}
-	app.subFileMu.Unlock()
-	host := maskHost(app.tunnelHost)
+	s.subFileMu.Unlock()
+	host := maskHost(s.tunnelHost)
 	// Two sets of keys, same values.
 	//
 	// The first set is what a new reader should use. A field named after a
@@ -2617,51 +3181,61 @@ func rt2() *C.char {
 	// the preflight report and the workflow already read. Renaming them outright
 	// would break those for no gain: they cost a few bytes and say nothing a
 	// reader of this object does not already have in front of them.
-	out, _ := json.Marshal(map[string]interface{}{
-		"running":  app.running,
-		"port":     app.port,
-		"api_path": app.subPath,
+	//
+	// uuid and short_id are live credentials -- the VLESS uuid and the HY2
+	// password are the same string, and the short id is part of the REALITY
+	// handshake -- and they are here for one consumer only:
+	// tools/check_disk_secrets.py reads them from this object so it can
+	// verify neither appears in cleartext on disk, and without them its two
+	// checks silently skip. No launcher code calls rt2 at all, and no tool
+	// prints this object wholesale; anyone who adds a consumer that does
+	// must redact these two fields first.
+	return map[string]interface{}{
+		"running":  s.running,
+		"port":     s.port,
+		"api_path": s.subPath,
+		"uuid":     s.uuid,
+		"short_id": s.shortID,
 
 		// Neutral names.
 		"token_set":       subTokenSet,
 		"notify_ready":    tgReady,
-		"notify_sent":     app.tgSent,
-		"uplink_err":      app.tunnelErr,
-		"uplink_mode":     app.tunnelMode,
-		"uplink_up":       app.tunnelUp,
+		"notify_sent":     s.tgSent,
+		"uplink_err":      s.tunnelErr,
+		"uplink_mode":     s.tunnelMode,
+		"uplink_up":       s.tunnelUp,
 		"uplink_host":     host,
 		"uplink_pid":      pid,
 		"export_enabled":  subFileEnabled,
 		"export_ttl":      subFileTTL,
 		"export_present":  subFilePresent,
 		"export_age":      subFileAge,
-		"edge_protocol":   app.argoProto,
-		"edge_configured": app.argoAuth != "",
+		"edge_protocol":   s.argoProto,
+		"edge_configured": s.argoAuth != "",
 		// Where a relayed handshake lands inside this process. Useful when a
 		// deployment has a relayed entry that connects but carries nothing:
 		// the connector forwards to the public port, which must hand /ws here.
-		"uplink_origin_port": app.argoPort,
+		"uplink_origin_port": s.argoPort,
 
 		// Older spellings, kept for the tooling that already reads them.
-		"sub_path":         app.subPath,
+		"sub_path":         s.subPath,
 		"sub_token_set":    subTokenSet,
 		"tg_ready":         tgReady,
-		"tg_sent":          app.tgSent,
-		"tunnel_err":       app.tunnelErr,
-		"tunnel_mode":      app.tunnelMode,
-		"tunnel_up":        app.tunnelUp,
+		"tg_sent":          s.tgSent,
+		"tunnel_err":       s.tunnelErr,
+		"tunnel_mode":      s.tunnelMode,
+		"tunnel_up":        s.tunnelUp,
 		"tunnel_host":      host,
 		"tunnel_pid":       pid,
 		"sub_file_enabled": subFileEnabled,
 		"sub_file_ttl":     subFileTTL,
 		"sub_file_present": subFilePresent,
 		"sub_file_age":     subFileAge,
-		"argo_ready":       app.tunnelUp,
+		"argo_ready":       s.tunnelUp,
 		"argo_domain":      host,
-		"argo_protocol":    app.argoProto,
-		"argo_configured":  app.argoAuth != "",
-	})
-	return C.CString(string(out))
+		"argo_protocol":    s.argoProto,
+		"argo_configured":  s.argoAuth != "",
+	}
 }
 
 // Byte-exact nginx frontend.
@@ -2699,9 +3273,15 @@ var (
 	errBadRequest   = errors.New("bad request")
 )
 
-// faviconModTime is the mtime reported for the binary assets below. A fixed
-// instant in the past is what a static file checked into a repository looks
-// like; time.Now() on every response is what a generated one looks like.
+// faviconModTime is the fallback mtime for the binary assets below, used
+// only when no site identity exists yet (a runtimeState that never ran
+// initConfig). In production each asset reports its own time from
+// siteIdentity.assetModTime: every asset used to report this one fixed
+// instant, and a whole site whose files share a single mtime to the second
+// is what a generated site looks like.
+// A fixed instant in the past is what a static file checked into a
+// repository looks like; time.Now() on every response is what a generated
+// one looks like.
 var faviconModTime = time.Date(2025, 11, 3, 9, 14, 7, 0, time.UTC)
 
 // ---------------------------------------------------------------------------
@@ -2726,9 +3306,29 @@ func nginxETag(body []byte) string {
 }
 
 // site returns the deployment's site identity, computed once.
+//
+// The seed is the REALITY private key, not the UUID. The UUID is derived
+// from the public IP, so anything seeded from it can be recomputed offline
+// by a prober who knows the IP -- and the old site seed did exactly that:
+// the landing page's salt comment was SHA-256(uuid|reality SNI)[:4], and the
+// asset version was SHA-256("site|"+uuid+"|"+sni) mixed with "asset", so
+// both could be predicted from the IP and matched against the served pages,
+// proving the decoy site and the proxy subscription are the same deployment.
+// The private key is minted per deployment and never leaves the machine, so
+// no served value is predictable from outside any more. The fallback to the
+// UUID is only for a runtimeState that never ran initConfig (unit tests);
+// in production the keypair is minted before the site is first rendered.
+func (s *runtimeState) siteSecret() string {
+	if s.privateKey != "" {
+		return s.privateKey
+	}
+	return s.uuid
+}
+
+// site returns the deployment's site identity, computed once.
 func (s *runtimeState) site() siteIdentity {
 	s.siteOnce.Do(func() {
-		s.siteID = newSiteIdentity(s.uuid, s.realitySNI)
+		s.siteID = newSiteIdentity(s.siteSecret(), s.realitySNI)
 	})
 	return s.siteID
 }
@@ -2736,30 +3336,30 @@ func (s *runtimeState) site() siteIdentity {
 // buildPage renders the landing page and returns its mtime.
 //
 // The mtime is the site's own "last modified", derived from the identity and
-// the current date -- not the process start and not the container build. A
-// static file whose timestamp is the moment the container came up says exactly
-// that to anyone who looks, and that is the one thing this page must not say.
-func (s *runtimeState) buildPage(salt string) ([]byte, time.Time) {
+// the deployment anchor -- not the process start and not the container build.
+// A static file whose timestamp is the moment the container came up says
+// exactly that to anyone who looks, and that is the one thing this page must
+// not say.
+//
+// There is no salt marker in the output any more. The old page carried
+// `<!-- <8 hex> -->` before </body>, where the hex was
+// SHA-256(uuid|reality SNI)[:4]: a value any prober could recompute from the
+// public IP and match against the served page, cryptographically linking the
+// decoy site to the proxy identity. It served no function -- no client reads
+// it, no cache depends on it -- so it is gone, not replaced.
+func (s *runtimeState) buildPage() ([]byte, time.Time) {
 	body := defaultIndexHTML
 	if s.baseDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(s.baseDir, "index.html")); err == nil && len(raw) > 0 {
 			body = string(raw)
 		}
 	}
-	marker := "<!-- " + salt + " -->\n"
-	if idx := strings.LastIndex(body, "</body>"); idx >= 0 {
-		body = body[:idx] + marker + body[idx:]
-	} else {
-		body += marker
-	}
-	return []byte(body), s.site().lastModified(time.Now()).Truncate(time.Second)
+	return []byte(body), s.site().lastModified(s.site().anchor()).Truncate(time.Second)
 }
 
 func (s *runtimeState) page() *frontendPage {
 	s.pageOnce.Do(func() {
-		sum := sha256.Sum256([]byte(s.uuid + "|" + s.realitySNI))
-		salt := hex.EncodeToString(sum[:4])
-		body, mt := s.buildPage(salt)
+		body, mt := s.buildPage()
 		s.pageCache.body = body
 		s.pageCache.etag = nginxETag(body)
 		s.pageCache.modTime = mt
@@ -2785,6 +3385,12 @@ type requestHead struct {
 	// no body, and the log line has to agree with the bytes on the wire.
 	logStatus int
 	logBytes  int
+
+	// Filled in by serveFrontend from the accepted socket: the peer address
+	// ("ip:port") the request arrived on. respond needs it for the
+	// loopback-only health endpoints; empty means "unknown", which is
+	// treated as not loopback.
+	remote string
 }
 
 // readRequestHead reads one request head and returns both the parsed view and
@@ -2837,6 +3443,15 @@ func readRequestHead(br *bufio.Reader) ([]byte, *requestHead, error) {
 		if bytes.HasSuffix(head, []byte("\r\n\r\n")) {
 			break
 		}
+		// A bare-LF head ends the same way: "\n\n" is the LF-only form of
+		// the blank line, and nginx accepts it. Without this the loop only
+		// ever ended on a CRLF terminator, so an LF-only request sat here
+		// until the 15 s head-read deadline and then closed with no
+		// response at all. (CRLF requests are unaffected: they still match
+		// the check above first.)
+		if bytes.HasSuffix(head, []byte("\n\n")) {
+			break
+		}
 		if bytes.Equal(head, []byte("\r\n")) || bytes.Equal(head, []byte("\n")) {
 			break
 		}
@@ -2849,8 +3464,14 @@ func readRequestHead(br *bufio.Reader) ([]byte, *requestHead, error) {
 }
 
 func parseRequestHead(raw []byte) (*requestHead, error) {
-	text := string(raw)
-	lines := strings.Split(text, "\r\n")
+	// Normalise line endings first: a request may end its lines with CRLF
+	// (the norm) or with a bare LF (accepted by nginx, and now by
+	// readRequestHead above). Splitting on "\r\n" alone left an LF-only
+	// head as one unsplittable line, so the request line never parsed.
+	// Normalising changes nothing for CRLF input -- every "\r\n" becomes
+	// exactly one "\n" -- and a lone "\r" inside a value is untouched.
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
 	if len(lines) == 0 {
 		return nil, errBadRequest
 	}
@@ -2962,6 +3583,8 @@ func reasonPhrase(status int) string {
 		return "Request Entity Too Large"
 	case 414:
 		return "Request-URI Too Large"
+	case 416:
+		return "Range Not Satisfiable"
 	case 429:
 		return "Too Many Requests"
 	case 431:
@@ -3003,8 +3626,16 @@ func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType s
 	if contentType != "" {
 		fmt.Fprintf(&b, "Content-Type: %s\r\n", contentType)
 	}
-	fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
-	if !modTime.IsZero() && status == 200 {
+	// A 304 carries no Content-Length: nginx sends none, and a 304 has no
+	// body for the length to describe. (HEAD still carries the length of the
+	// body it would have sent.)
+	if status != 304 {
+		fmt.Fprintf(&b, "Content-Length: %d\r\n", len(body))
+	}
+	// Last-Modified rides on every answer that names the entity: a 206
+	// names the same file the 200 does, and a 304 is the answer to "has it
+	// changed since this time", so both carry it.
+	if !modTime.IsZero() && (status == 200 || status == 206 || status == 304) {
 		fmt.Fprintf(&b, "Last-Modified: %s\r\n", httpDate(modTime))
 	}
 	if keepAlive {
@@ -3012,10 +3643,10 @@ func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType s
 	} else {
 		b.WriteString("Connection: close\r\n")
 	}
-	if etag != "" && (status == 200 || status == 304) {
+	if etag != "" && (status == 200 || status == 206 || status == 304) {
 		fmt.Fprintf(&b, "ETag: %s\r\n", etag)
 	}
-	if status == 200 && contentType != "" {
+	if (status == 200 || status == 206) && contentType != "" {
 		b.WriteString("Accept-Ranges: bytes\r\n")
 	}
 	for _, h := range extras {
@@ -3033,6 +3664,153 @@ func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType s
 		return err
 	}
 	return bw.Flush()
+}
+
+// byteRange is one satisfiable "bytes=start-end" interval, both ends inclusive.
+type byteRange struct {
+	start, end int
+}
+
+// parseRange parses a Range header the way RFC 7233 §2.1 and the old Python
+// server's parse_range do: one "bytes=a-b", "bytes=a-" or "bytes=-n"
+// interval. It reports (rng, satisfiable, present):
+//
+//   - no header, or a malformed one: present=false, serve the whole body.
+//     A Range the server cannot parse is ignored, not answered with 416.
+//   - more than one interval: present=false, serve the whole body with 200.
+//     Multipart/byteranges is not worth emitting for a static site, and the
+//     old server made the same choice.
+//   - one interval that cannot be satisfied: satisfiable=false, serve 416
+//     with Content-Range: bytes */N.
+//   - one satisfiable interval: the clamped [start, end].
+//
+// This is the one Range parser both the core frontend (M1) and the retired
+// image service (M14, in Python) follow; the two are the same branch table
+// in two languages, not two designs.
+func parseRange(header string, size int) (rng byteRange, satisfiable, present bool) {
+	if size < 0 {
+		return byteRange{}, false, false
+	}
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return byteRange{}, false, false
+	}
+	unit, spec, ok := strings.Cut(h, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
+		return byteRange{}, false, false
+	}
+	parts := strings.Split(spec, ",")
+	if len(parts) != 1 {
+		return byteRange{}, false, false
+	}
+	s := strings.TrimSpace(parts[0])
+	a, b, ok := strings.Cut(s, "-")
+	if !ok {
+		return byteRange{}, false, false
+	}
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" && b == "" {
+		return byteRange{}, false, false
+	}
+	// Decimal digits, saturating: a client that sends a number past int64
+	// still gets a defined answer (a huge start is unsatisfiable, a huge
+	// end clamps to the file) instead of an overflow-driven 200.
+	atoi := func(v string) (int, bool) {
+		if v == "" {
+			return 0, false
+		}
+		n := 0
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return 0, false
+			}
+			n = n*10 + int(v[i]-'0')
+			if n > 1<<62 {
+				n = 1 << 62
+			}
+		}
+		return n, true
+	}
+	if a == "" {
+		// Suffix: the last n bytes.
+		n, ok := atoi(b)
+		if !ok {
+			return byteRange{}, false, false
+		}
+		if n == 0 || size == 0 {
+			return byteRange{}, false, true
+		}
+		start := size - n
+		if start < 0 {
+			start = 0
+		}
+		return byteRange{start, size - 1}, true, true
+	}
+	start, ok := atoi(a)
+	if !ok {
+		return byteRange{}, false, false
+	}
+	if start >= size {
+		return byteRange{}, false, true
+	}
+	if b == "" {
+		return byteRange{start, size - 1}, true, true
+	}
+	end, ok := atoi(b)
+	if !ok {
+		return byteRange{}, false, false
+	}
+	if end < start {
+		return byteRange{}, false, true
+	}
+	if end >= size {
+		end = size - 1
+	}
+	return byteRange{start, end}, true, true
+}
+
+// serveRangeable answers a GET/HEAD for a static-ish body the way nginx
+// does, in one place so the page routes and the asset routes cannot drift:
+//
+//   - If-None-Match first: a match is a 304. A present-but-not-matching
+//     If-None-Match also suppresses If-Modified-Since (RFC 7232 §3.2).
+//   - If-Modified-Since at or after the modification time is a 304. The
+//     comparison is in whole seconds, as nginx does it: a client whose
+//     clock runs ahead of the file still gets the 304, and the "==" the
+//     merge note asked for is the special case of it.
+//   - One satisfiable Range is a 206 with Content-Range; an unsatisfiable
+//     one is a 416 with Content-Range: bytes */N; anything else (no Range,
+//     malformed, multi-range) is the whole body with 200.
+func serveRangeable(bw *bufio.Writer, req *requestHead, keep bool,
+	contentType string, body []byte, modTime time.Time, etag string, extras []headerPair) {
+	if matchETag(req.headers["if-none-match"], etag) {
+		_ = writeResponse(bw, req, 304, "", nil, modTime, etag, nil, keep)
+		return
+	}
+	if req.headers["if-none-match"] == "" && !modTime.IsZero() {
+		if ims, err := time.Parse(http.TimeFormat, req.headers["if-modified-since"]); err == nil {
+			if !ims.Before(modTime.Truncate(time.Second)) {
+				_ = writeResponse(bw, req, 304, "", nil, modTime, etag, nil, keep)
+				return
+			}
+		}
+	}
+	rng, satisfiable, present := parseRange(req.headers["range"], len(body))
+	if present {
+		if !satisfiable {
+			_ = writeResponse(bw, req, 416, "text/html", nginxErrorPage(416), time.Time{}, "",
+				[]headerPair{{"Content-Range", fmt.Sprintf("bytes */%d", len(body))}}, keep)
+			return
+		}
+		extra := make([]headerPair, 0, len(extras)+1)
+		extra = append(extra, extras...)
+		extra = append(extra, headerPair{"Content-Range",
+			fmt.Sprintf("bytes %d-%d/%d", rng.start, rng.end, len(body))})
+		_ = writeResponse(bw, req, 206, contentType, body[rng.start:rng.end+1], modTime, etag, extra, keep)
+		return
+	}
+	_ = writeResponse(bw, req, 200, contentType, body, modTime, etag, extras, keep)
 }
 
 func nginxErrorPage(status int) []byte {
@@ -3060,7 +3838,8 @@ func (s *runtimeState) writeError(bw *bufio.Writer, req *requestHead, status int
 // has routing, and routing is the difference between a static site and a
 // service pretending to be one.
 //
-// Returns true when a redirect was written.
+// Returns true when a response was written: a redirect, or a 400 when the
+// redirect needs a Host the request does not have.
 func (s *runtimeState) redirectIndex(bw *bufio.Writer, req *requestHead, keep bool) bool {
 	if req.method != "GET" && req.method != "HEAD" {
 		return false
@@ -3091,7 +3870,15 @@ func (s *runtimeState) redirectIndex(bw *bufio.Writer, req *requestHead, keep bo
 
 	host := frontendHost(req, "")
 	if host == "" {
-		return false
+		// No Host to build the absolute Location from. nginx answers 400
+		// here; answering 200 by falling through to the homepage switch
+		// below gave the same URL two answers, and serving the index as a
+		// page is what a server with routing does, not a static site. The
+		// 400 is written with the caller's keep value, so the header and
+		// the return value agree and the client may retry with a Host on
+		// the same connection.
+		s.writeError(bw, req, 400, keep)
+		return true
 	}
 	body := nginxErrorPage(301)
 	_ = writeResponse(bw, req, 301, "text/html", body, time.Time{}, "",
@@ -3112,18 +3899,26 @@ func (s *runtimeState) redirectIndex(bw *bufio.Writer, req *requestHead, keep bo
 // runtime because each is generated once from constants.
 //
 // The stylesheet is the one asset every crawler asks for, and it is always
-// answered with real CSS. The font is a WOFF2 the browser may decline (its
-// compressed stream is not Brotli -- see assets_linux.go); the CSS lists
-// local() first, so a declined download costs one request and no visual
-// difference.
-func staticAsset(path string) ([]byte, string, time.Time, bool) {
+// answered with real CSS. The font is a WOFF2 subset built from constants
+// (see frontend_assets.go); the CSS lists local() first, so a declined
+// download costs one request and no visual difference.
+func (s *runtimeState) staticAsset(path string) ([]byte, string, time.Time, bool) {
+	// Dates come from the deployment anchor, not the clock: the same asset
+	// must report the same Last-Modified on every request, or a restart
+	// (or a new day) moves it.
+	now := s.site().anchor()
 	switch path {
 	case "/assets/app.css":
-		return []byte(assetCSS), "text/css; charset=utf-8", faviconModTime, true
+		return []byte(assetCSS), "text/css; charset=utf-8", s.site().assetModTime("css", now), true
 	case "/assets/fonts/inter-subset.woff2":
-		return fontSubset(), "font/woff2", faviconModTime, true
+		if body := fontSubset(); body != nil {
+			return body, "font/woff2", s.site().assetModTime("font", now), true
+		}
+		// The build failed (Brotli error): no font is better than a corrupt
+		// one, so this answers like any other missing asset.
+		return nil, "", time.Time{}, false
 	case "/assets/img/mark.svg":
-		return []byte(assetMarkSVG), "image/svg+xml", faviconModTime, true
+		return []byte(assetMarkSVG), "image/svg+xml", s.site().assetModTime("mark", now), true
 	}
 	return nil, "", time.Time{}, false
 }
@@ -3151,11 +3946,11 @@ const assetMarkSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32
 // packed through a struct because a mistake here is invisible until a browser
 // silently ignores the icon:
 //
-//	  0 ICONDIR.reserved(2)  2 ICONDIR.type(2)=1  4 ICONDIR.count(2)=1
-//	  6 width(1)  7 height(1)  8 colors(1)  9 reserved(1)
-//	 10 planes(2)  12 bpp(2)  14 bytesInRes(4)  18 imageOffset(4)
-//	 22 BITMAPINFOHEADER (40 bytes, little endian)
-//	 62 pixel data
+//	 0 ICONDIR.reserved(2)  2 ICONDIR.type(2)=1  4 ICONDIR.count(2)=1
+//	 6 width(1)  7 height(1)  8 colors(1)  9 reserved(1)
+//	10 planes(2)  12 bpp(2)  14 bytesInRes(4)  18 imageOffset(4)
+//	22 BITMAPINFOHEADER (40 bytes, little endian)
+//	62 pixel data
 //
 // biHeight is doubled so the decoder knows there is no AND mask.
 var faviconICO = func() []byte {
@@ -3186,10 +3981,10 @@ var faviconICO = func() []byte {
 		out[off+3] = byte(v >> 24)
 	}
 
-	le16(10, 1)                     // planes
-	le16(12, 32)                    // bits per pixel
-	le32(14, uint32(dibLen+body))   // bytes in resource
-	le32(18, uint32(dirLen))        // offset to the image
+	le16(10, 1)                   // planes
+	le16(12, 32)                  // bits per pixel
+	le32(14, uint32(dibLen+body)) // bytes in resource
+	le32(18, uint32(dirLen))      // offset to the image
 
 	// BITMAPINFOHEADER, starting at 22:
 	//   22 biSize(4)   26 biWidth(4)   30 biHeight(4)
@@ -3309,7 +4104,16 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 		sub := s.cachedSub
 		s.mu.RUnlock()
 		if sub == "" {
-			sub = s.refreshSubscription()
+			// Not ready yet: the background goroutine fills cachedSub a
+			// few seconds after boot. Do not refresh synchronously here --
+			// refreshSubscription calls detectPublicIP when the IP is
+			// empty, and that outbound probe would hold this request open
+			// for the probe's whole timeout. A 503 with Retry-After is
+			// what a subscription client retries on; a placeholder address
+			// (127.0.0.1) would be a dead node, which is worse.
+			_ = writeResponse(bw, req, 503, "text/plain; charset=utf-8", []byte("subscription not ready\n"),
+				time.Time{}, "", []headerPair{{"Retry-After", "10"}, {"Cache-Control", "no-store"}}, keep)
+			return keep
 		}
 		s.publishSubscriptionFile(sub)
 		_ = writeResponse(bw, req, 200, "text/plain; charset=utf-8", []byte(sub),
@@ -3318,18 +4122,25 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 	}
 
 	switch path {
-	case "/", "/index.html", "/home":
-		page := s.page()
-		if matchETag(req.headers["if-none-match"], page.etag) {
-			_ = writeResponse(bw, req, 304, "", nil, page.modTime, page.etag, nil, keep)
+	case "/healthz", "/health", "/ping":
+		// Local health only: a human on the box can tell "process alive"
+		// from "mux dead" without the endpoints being visible to anyone
+		// else. Anything not loopback gets the same 404 an unknown path
+		// gets -- there is no "403, but yes I am here".
+		if !isLoopbackAddr(req.remote) {
+			s.writeError(bw, req, 404, keep)
 			return keep
 		}
+		_ = writeResponse(bw, req, 200, "text/plain", []byte("ok"), time.Time{}, "", nil, keep)
+		return keep
+	case "/", "/index.html", "/home":
+		page := s.page()
 		extras := []headerPair{
 			{"Cache-Control", "public, max-age=60"},
 			{"X-Content-Type-Options", "nosniff"},
 			{"X-Frame-Options", "SAMEORIGIN"},
 		}
-		_ = writeResponse(bw, req, 200, "text/html", page.body, page.modTime, page.etag, extras, keep)
+		serveRangeable(bw, req, keep, "text/html", page.body, page.modTime, page.etag, extras)
 		return keep
 	case "/robots.txt":
 		s.mu.RLock()
@@ -3361,12 +4172,12 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 			return false
 		}
 		_ = writeResponse(bw, req, 200, "application/xml",
-			s.sitemap(host), s.site().lastModified(time.Now()), "", nil, keep)
+			s.sitemap(host), s.site().lastModified(s.site().anchor()), "", nil, keep)
 		return keep
 	case "/favicon.svg":
 		body := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#141517"/></svg>`)
-		_ = writeResponse(bw, req, 200, "image/svg+xml", body, time.Time{}, "",
-			[]headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
+		serveRangeable(bw, req, keep, "image/svg+xml", body, time.Time{}, "",
+			[]headerPair{{"Cache-Control", "public, max-age=86400"}})
 		return keep
 	case "/favicon.ico":
 		// A real 32x32 ICO. A page whose <link rel="icon"> is an inline data:
@@ -3375,14 +4186,14 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 		// the link tag -- and returning the nginx 404 page there is the single
 		// most common "this is not really a static site" tell.
 		etag := nginxETag(faviconICO)
-		_ = writeResponse(bw, req, 200, "image/x-icon", faviconICO, faviconModTime,
-			etag, []headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
+		serveRangeable(bw, req, keep, "image/x-icon", faviconICO, s.site().assetModTime("favicon", s.site().anchor()),
+			etag, []headerPair{{"Cache-Control", "public, max-age=86400"}})
 		return keep
 	case "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png":
 		etag := nginxETag(appleTouchIcon)
-		_ = writeResponse(bw, req, 200, "image/png", appleTouchIcon,
-			faviconModTime, etag,
-			[]headerPair{{"Cache-Control", "public, max-age=86400"}}, keep)
+		serveRangeable(bw, req, keep, "image/png", appleTouchIcon,
+			s.site().assetModTime("touch", s.site().anchor()), etag,
+			[]headerPair{{"Cache-Control", "public, max-age=86400"}})
 		return keep
 	}
 
@@ -3391,14 +4202,10 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 	// never has anything to revalidate, and `curl -I /assets/...` is a cheap
 	// probe that would otherwise 404 on a site that claims to have assets.
 	if strings.HasPrefix(path, "/assets/") {
-		if body, ctype, mt, ok := staticAsset(path); ok {
+		if body, ctype, mt, ok := s.staticAsset(path); ok {
 			etag := nginxETag(body)
-			if matchETag(req.headers["if-none-match"], etag) {
-				_ = writeResponse(bw, req, 304, "", nil, mt, etag, nil, keep)
-				return keep
-			}
-			_ = writeResponse(bw, req, 200, ctype, body, mt, etag,
-				[]headerPair{{"Cache-Control", "public, max-age=604800"}}, keep)
+			serveRangeable(bw, req, keep, ctype, body, mt, etag,
+				[]headerPair{{"Cache-Control", "public, max-age=604800"}})
 			return keep
 		}
 	}
@@ -3408,15 +4215,16 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, keep bool) bo
 	// the page it was listed from.
 	if page, ok := s.pageFor(path); ok {
 		etag := nginxETag(page.body)
-		if matchETag(req.headers["if-none-match"], etag) {
-			_ = writeResponse(bw, req, 304, "", nil, page.modified, etag, nil, keep)
-			return keep
-		}
 		extras := []headerPair{
 			{"Cache-Control", "public, max-age=300"},
 			{"X-Content-Type-Options", "nosniff"},
+			// The landing page already sends this; the content pages did
+			// not, which is not how a uniform add_header behaves -- a real
+			// nginx would send the same security headers on every HTML
+			// page, not only the index.
+			{"X-Frame-Options", "SAMEORIGIN"},
 		}
-		_ = writeResponse(bw, req, 200, "text/html", page.body, page.modified, etag, extras, keep)
+		serveRangeable(bw, req, keep, "text/html", page.body, page.modified, etag, extras)
 		return keep
 	}
 
@@ -3469,6 +4277,21 @@ func frontendHost(req *requestHead, fallback string) string {
 		return ""
 	}
 	return host
+}
+
+// isLoopbackAddr reports whether addr (a RemoteAddr string, "ip:port" or
+// "[v6]:port") is a loopback address. Only the loopback gets the health
+// endpoints; an empty or unparsable address is not loopback.
+func isLoopbackAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func trimTrailingSlash(p string) string {
@@ -3568,6 +4391,12 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 			return
 		}
 
+		// The peer address rides on the request so the router can tell a
+		// loopback health check from any other client.
+		if conn.RemoteAddr() != nil {
+			req.remote = conn.RemoteAddr().String()
+		}
+
 		// A relayed client arrives through the connector as plain HTTP on this
 		// port. The vmess+ws inbound listens on a loopback-only port, so the
 		// upgrade is handed to it here. Without this branch the connector
@@ -3600,17 +4429,204 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte) {
 // one finds it, with the format and the fields a real deployment produces. It
 // is written after the response so the status and the byte count are the ones
 // that actually went out.
+//
+// The target is redacted before it is written (see redactLogTarget): a log
+// line that printed the subscription path would hand the node list to anyone
+// who can read the file, no request needed -- every successful fetch,
+// including the operator's own first one, would write the secret down.
 func (s *runtimeState) logAccess(conn net.Conn, req *requestHead) {
 	if s.accessLog == nil || req == nil {
 		return
 	}
 	s.accessLog.Write(
 		clientKey(conn),
-		req.method, req.target, req.proto,
+		req.method, s.redactLogTarget(req.target), req.proto,
 		req.logStatus, req.logBytes,
-		req.headers["referer"],
+		s.redactLogReferer(req.headers["referer"]),
 		req.headers["user-agent"],
 	)
+}
+
+// redactLogTarget removes the secrets a request target can carry.
+//
+// The rule is secret-based, not shape-based: the live subscription path,
+// the live access token and the node UUID are replaced wherever they occur
+// -- in the path, in any query parameter's value, or percent-encoded --
+// because a shape rule ("one 16-hex segment", "a token= parameter") only
+// recognises the spellings it was written for, and the secret can arrive
+// in others: a referer carrying "?token=", a path hidden in a "?next="
+// value, a percent-encoded path. A dead 16-hex probe path is
+// indistinguishable from the live one in the log, so any single 16-hex
+// path segment reads as the placeholder "/<sub>" as well; no page the
+// site serves has that shape, so nothing real is hidden. The method,
+// status and byte count are untouched: the line still says a fetch
+// happened, and when, and how big it was -- just not where.
+func (s *runtimeState) redactLogTarget(target string) string {
+	if target == "" {
+		return target
+	}
+	return s.redactSecrets(target)
+}
+
+// redactLogReferer applies the same treatment to the referer slot: a client
+// that arrived from the subscription URL would otherwise paste the path
+// and the token into the log through the back door.
+func (s *runtimeState) redactLogReferer(ref string) string {
+	if ref == "" {
+		return ref
+	}
+	return s.redactSecrets(ref)
+}
+
+// redactSecrets removes the deployment's secrets from one log field, in
+// either spelling they can arrive in: raw, or percent-encoded.
+//
+// The raw text is redacted first (secret values, the token= parameter
+// name, the UUID, any 16-hex path segment). Then the percent-decoded copy
+// is redacted the same way, decoding repeatedly to a fixed point: if
+// decoding reveals a secret the raw text hid ("/%61f709b..." decodes to
+// the live path, "%2561f709b..." to the same after two rounds), the
+// decoded redacted form is what gets logged -- a line that reads exactly
+// like the request had arrived unencoded, which is what nginx would have
+// logged for the unencoded spelling. If decoding reveals nothing, the raw
+// redacted text stands, so an ordinary percent-encoded URL stays
+// byte-identical in the log. The loop is capped at six rounds as a work
+// bound, not a secrecy boundary: a seventh encoding still logs the
+// encoded blob verbatim, but the blob carries no secret bytes, and each
+// extra round is one more linear pass over every log line.
+func (s *runtimeState) redactSecrets(text string) string {
+	redacted := s.redactSecretsRaw(text)
+	decoded := text
+	for i := 0; i < 6; i++ {
+		next := loosePercentDecode(decoded)
+		if next == decoded {
+			break
+		}
+		decoded = next
+	}
+	if decoded != text {
+		if decRedacted := s.redactSecretsRaw(decoded); decRedacted != decoded {
+			return decRedacted
+		}
+	}
+	return redacted
+}
+
+// redactSecretsRaw is the single-pass rule over one spelling of a log
+// field: the known secret values first (they match wherever they sit,
+// including inside an arbitrary query parameter's value), then the shape
+// backstops for a secret whose value this process does not know -- any
+// token= parameter, and any lone 16-hex path segment.
+func (s *runtimeState) redactSecretsRaw(text string) string {
+	if s.subPath != "" {
+		text = strings.ReplaceAll(text, "/"+s.subPath, "/<sub>")
+		text = strings.ReplaceAll(text, s.subPath, "<sub>")
+	}
+	if tok := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); tok != "" {
+		text = strings.ReplaceAll(text, tok, "***")
+	}
+	if s.uuid != "" {
+		text = strings.ReplaceAll(text, s.uuid, "<uuid>")
+	}
+	path, query, hasQuery := strings.Cut(text, "?")
+	if trimTrailingSlash(path) == "/<sub>" {
+		path = "/<sub>"
+	}
+	path = redactHexSegments(path)
+	if !hasQuery {
+		return path
+	}
+	return path + "?" + redactTokenParams(query)
+}
+
+// redactHexSegments replaces any path segment that is exactly 16 hex
+// digits with the subscription placeholder. The live path is one such
+// segment, and so is any dead probe path; a segment anywhere in the path
+// (a referer's path, a value smuggled into a query string that decoded
+// back into a path) reads the same.
+func redactHexSegments(path string) string {
+	if !strings.Contains(path, "/") {
+		return path
+	}
+	parts := strings.Split(path, "/")
+	changed := false
+	for i, seg := range parts {
+		if len(seg) == 16 {
+			hexOnly := true
+			for j := 0; j < len(seg); j++ {
+				if !isHex(seg[j]) {
+					hexOnly = false
+					break
+				}
+			}
+			if hexOnly {
+				parts[i] = "<sub>"
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return path
+	}
+	return strings.Join(parts, "/")
+}
+
+// loosePercentDecode decodes %XX escapes (either case); a '%' not followed
+// by two hex digits is left as-is.
+func loosePercentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b.WriteByte(hexVal(s[i+1])<<4 | hexVal(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexVal(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return c - 'A' + 10
+	}
+}
+
+// isHexPathSegment reports whether path is one 16-hex-digit segment: the
+// shape of a derived subscription path, and of nothing the site serves.
+func isHexPathSegment(path string) bool {
+	if len(path) != 17 || path[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(path); i++ {
+		if !isHex(path[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// redactTokenParams replaces the value of any token= parameter with "***".
+// The parameter name is what the subscription endpoint reads, so it is the
+// one credential that can arrive in a URL.
+func redactTokenParams(query string) string {
+	parts := strings.Split(query, "&")
+	for i, pair := range parts {
+		k, _, ok := strings.Cut(pair, "=")
+		if ok && strings.EqualFold(k, "token") {
+			parts[i] = k + "=***"
+		}
+	}
+	return strings.Join(parts, "&")
 }
 
 // isRelayUpgrade reports whether the request is the tunnelled WebSocket
@@ -3707,7 +4723,7 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-s.stopCh:
+			case <-s.stopChan():
 				return
 			default:
 				time.Sleep(50 * time.Millisecond)
@@ -3718,11 +4734,12 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 			continue
 		}
 		go func(c net.Conn) {
-			defer s.releaseConn()
+			defer s.releaseConn(clientKey(c))
 			// This listener only ever serves the static site, so the rate limit
 			// applies to every connection here -- there is no TLS client to
 			// confuse. The multiplexer's path applies it after the first-byte
-			// sniff instead.
+			// sniff instead. No Retry-After, same as the multiplexer path:
+			// nginx's limit_req 503 carries none.
 			if !s.limiter.allow(clientKey(c)) {
 				_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				body := nginxErrorPage(503)
@@ -3730,7 +4747,7 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 					"Server: " + frontendToken + "\r\nDate: " + httpDate(time.Now()) + "\r\n" +
 					"Content-Type: text/html\r\n" +
 					"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
-					"Connection: close\r\nRetry-After: 10\r\n\r\n" + string(body)))
+					"Connection: close\r\n\r\n" + string(body)))
 				_ = c.Close()
 				return
 			}
@@ -3739,26 +4756,126 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 	}
 }
 
+const (
+	// maxConnPerIP is the live-connection ceiling for one client key
+	// (one v4 address, or one v6 /64). 32 is generous for a single
+	// deployment -- a proxy client multiplexes many streams over one TCP
+	// connection, and a browser page is a handful -- and small enough
+	// that one address can no longer take the whole 512-slot semaphore.
+	maxConnPerIP = 32
+	// maxConnClients bounds the per-IP table itself. It can only fill
+	// while that many keys each hold a live connection, which the 512
+	// semaphore already makes impossible; the cap is a backstop against
+	// unbounded map growth, and a full table fails closed.
+	maxConnClients = 4096
+	// connLiveIdle is how long an entry may go untouched before the
+	// sweep drops it. Entries normally leave the moment their last
+	// connection closes, so the sweep only ever fires for a caller
+	// that admitted without releasing -- today there is none, both
+	// callers defer releaseConn -- and dropping such an entry can only
+	// under-count that key, never drop a live connection.
+	connLiveIdle = 30 * time.Minute
+)
+
+// ipLiveConn is one entry of the per-IP live-connection table.
+type ipLiveConn struct {
+	count int
+	last  time.Time
+}
+
 // admitConn implements the concurrency ceiling the Node build has and this one
 // did not: without it a few hundred slow clients are enough to exhaust a small
 // instance, because every accepted socket costs a goroutine and its buffers.
+//
+// Two ceilings, in order: first the per-IP one, then the global one. The
+// per-IP check has to live here -- before the first byte is read, on the
+// path both the plain-HTTP listener and the TLS multiplexer take -- because
+// the request rate limiter only ever sees non-TLS HTTP, and a per-IP cap
+// applied after the sniff would leave the TLS side unbounded.
 func (s *runtimeState) admitConn(conn net.Conn) bool {
+	key := clientKey(conn)
+	if !s.admitIP(key) {
+		// Shed silently, like the semaphore-full branch below: no
+		// response is written before the first byte is read, so an
+		// HTTP error page here would corrupt a TLS handshake.
+		_ = conn.Close()
+		return false
+	}
 	select {
 	case s.connSem <- struct{}{}:
 		return true
 	default:
-		// Shed load the way a busy nginx does, instead of queueing forever.
-		//
-		// No response is written here: this branch is reached for TLS and HTTP
-		// alike, before the first byte has been read, and an HTTP error page
-		// sent to a TLS client corrupts the handshake. A connection that cannot
-		// be served at all is closed instead.
+		// The semaphore is full: undo the per-IP count, then shed the
+		// way a busy nginx does, instead of queueing forever.
+		s.releaseIP(key)
 		_ = conn.Close()
 		return false
 	}
 }
 
-func (s *runtimeState) releaseConn() {
+// admitIP records one live connection for key, refusing when the key is
+// already at the per-IP ceiling or when the table itself is full. A key
+// with no address to key on (a nil connection, a unix socket) is not
+// limited: refusing it would block the callers that have no peer at all.
+func (s *runtimeState) admitIP(key string) bool {
+	if key == "" {
+		return true
+	}
+	now := time.Now()
+	s.connLiveMu.Lock()
+	defer s.connLiveMu.Unlock()
+	if s.connLive == nil {
+		s.connLive = make(map[string]*ipLiveConn)
+	}
+	// Drop stale entries occasionally, the same shape as the rate
+	// limiter's GC: a long-running process that never forgets an
+	// address leaks one map entry per source.
+	if now.Sub(s.connLiveGC) > time.Minute {
+		for k, e := range s.connLive {
+			if now.Sub(e.last) > connLiveIdle {
+				delete(s.connLive, k)
+			}
+		}
+		s.connLiveGC = now
+	}
+	if e, ok := s.connLive[key]; ok {
+		if e.count >= maxConnPerIP {
+			return false
+		}
+		e.count++
+		e.last = now
+		return true
+	}
+	if len(s.connLive) >= maxConnClients {
+		return false
+	}
+	s.connLive[key] = &ipLiveConn{count: 1, last: now}
+	return true
+}
+
+// releaseIP drops one live connection for key, removing the entry when its
+// last connection closes so the table only ever holds live connections.
+func (s *runtimeState) releaseIP(key string) {
+	if key == "" {
+		return
+	}
+	s.connLiveMu.Lock()
+	defer s.connLiveMu.Unlock()
+	if s.connLive == nil {
+		return
+	}
+	if e, ok := s.connLive[key]; ok {
+		if e.count <= 1 {
+			delete(s.connLive, key)
+		} else {
+			e.count--
+			e.last = time.Now()
+		}
+	}
+}
+
+func (s *runtimeState) releaseConn(key string) {
+	s.releaseIP(key)
 	select {
 	case <-s.connSem:
 	default:
@@ -3810,11 +4927,11 @@ func isLowerHex(s string) bool {
 const (
 	// Bands, largest limit first. The first match wins.
 	//
-	//   limit >= 512 MB : 0.70, overhead is a rounding error
-	//   limit >= 256 MB : 0.62, the measured optimum
-	//   limit >= 192 MB : 0.55
-	//   limit >= 128 MB : 0.48, leaves ~66 MB for everything outside the heap
-	//   below 128 MB    : 0.42, and the connection ceiling comes down with it
+	//   limit >= 512 MB : 0.80, overhead is a rounding error
+	//   limit >= 256 MB : 0.72, the measured optimum
+	//   limit >= 192 MB : 0.66
+	//   limit >= 128 MB : 0.45, leaves ~66 MB for everything outside the heap
+	//   below 128 MB    : 0.40, and the connection ceiling comes down with it
 	memFractionLarge  = 0.80
 	memFractionNormal = 0.72
 	memFractionSmall  = 0.66

@@ -59,17 +59,21 @@ def one(path="/", method="GET"):
 
 
 def main():
+    # Environment before dlopen: the core reads its settings when rt0 runs,
+    # and a variable set after the library is mapped is read too late.
+    # (SERVER_PORT etc. would mostly still work in-process through core.go's
+    # libc-getenv fallback, but nothing here should depend on which view the
+    # core happens to use.)
+    os.environ["SERVER_PORT"] = str(PORT)
+    os.environ["NOTIFY_ON"] = "0"
+    os.environ["EXPORT_FILE"] = "0"
+    os.environ["KSRT_STEALTH"] = "0"
+
     lib = ctypes.CDLL(os.path.abspath(LIB))
     lib.rt0.argtypes = [ctypes.c_char_p]
     lib.rt0.restype = ctypes.c_char_p
     lib.rt1.argtypes = []
     lib.rt1.restype = ctypes.c_int
-
-    os.environ["SERVER_PORT"] = str(PORT)
-    os.environ["LINK_MODE"] = "off"
-    os.environ["NOTIFY_ON"] = "0"
-    os.environ["EXPORT_FILE"] = "0"
-    os.environ["KSRT_STEALTH"] = "0"
 
     if lib.rt0(None):
         print("FATAL: rt0 failed")

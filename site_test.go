@@ -56,6 +56,36 @@ func TestPostDatesDescendingAndBounded(t *testing.T) {
 	}
 }
 
+// The gaps are irregular, not a fixed cadence: every gap used to be the same
+// value (pick("gap", 9, 70) draws one value per label), which made five posts
+// exactly 19 days apart. The index is now part of the label, so the gaps
+// differ while the dates stay deterministic per identity.
+func TestPostDatesGapsAreIrregular(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	for _, uuid := range []string{"uuid", "a", "b", "c", "d", "e", "f", "g"} {
+		id := newSiteIdentity(uuid, "example.com")
+		dates := id.postDates(now, 6)
+		if len(dates) < 6 {
+			t.Fatalf("identity %q: only %d dates", uuid, len(dates))
+		}
+		gaps := make(map[time.Duration]bool)
+		for i := 1; i < len(dates); i++ {
+			gaps[dates[i-1].Sub(dates[i])] = true
+		}
+		if len(gaps) == 1 {
+			t.Fatalf("identity %q: all %d gaps identical (%v)", uuid, len(dates)-1, dates[0].Sub(dates[1]))
+		}
+		// Determinism is the other half: the same identity and instant must
+		// produce the same irregular gaps, or a restart moves every date.
+		again := id.postDates(now, 6)
+		for i := range dates {
+			if !dates[i].Equal(again[i]) {
+				t.Fatalf("identity %q: dates moved between calls", uuid)
+			}
+		}
+	}
+}
+
 func TestLastModifiedMatchesNewestPost(t *testing.T) {
 	id := newSiteIdentity("uuid", "example.com")
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
@@ -133,7 +163,9 @@ func TestContentPagesAreCoherent(t *testing.T) {
 
 func TestPageForFindsJournalEntry(t *testing.T) {
 	s := &runtimeState{uuid: "uuid", realitySNI: "example.com"}
-	dates := s.site().postDates(time.Now(), 1)
+	// Dates come from the deployment anchor, not the clock: a date computed
+	// from time.Now() no longer names a page.
+	dates := s.site().postDates(s.site().anchor(), 1)
 	if len(dates) == 0 {
 		t.Skip("no post dates")
 	}

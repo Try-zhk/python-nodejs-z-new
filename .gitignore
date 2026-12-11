@@ -48,3 +48,7 @@ runtime_core.exe
 # 图片是运行时抓的，不是源码
 images/
 thumbs/
+
+# `go build ./...` writes the root main package binary here (single main package)
+# CI never hits this (build.sh always passes -o), but keep it out of git status.
+/runtime_core

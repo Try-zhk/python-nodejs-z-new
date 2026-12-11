@@ -61,7 +61,7 @@ APP_BASE_DIR="$TMP/quick" \
 	SERVER_IP="203.0.113.10" \
 	CFIP="203.0.113.10" \
 	SUB_PATH="selftest" \
-	SUB_FILE_TTL="60" \
+	SUB_FILE_TTL="3" \
 	AS_TAG="example.com-US" \
 	HY2_OBFS="false" \
 	TG_NOTIFY="0" \
@@ -183,11 +183,17 @@ PY
 
 BAD="$TMP/tampered.so"
 SEG="${WORK:-build/pack-x86}/payload/s2.bin"
+# A missing segment must fail, not skip: the tamper test is the only thing
+# proving a tampered payload still answers silently, and a run that skips
+# it (segments artifact not downloaded, pack job changed its layout) used
+# to go green while proving nothing. If a local run has no pack output,
+# build it with pack.sh first instead of silently skipping the check.
 if [ ! -f "$SEG" ]; then
-	echo "selftest: skip tamper test (segment $SEG not found)"
-else
-	echo "selftest: tampered payload must fail identically every time"
-	python3 - "$SO" "$SEG" "$BAD" <<'PY'
+	echo "::error::selftest: tamper test cannot run, segment $SEG not found" >&2
+	exit 1
+fi
+echo "selftest: tampered payload must fail identically every time"
+python3 - "$SO" "$SEG" "$BAD" <<'PY'
 import sys
 
 so, seg, bad = sys.argv[1:4]
@@ -201,39 +207,38 @@ data[off] ^= 0xFF
 open(bad, "wb").write(bytes(data))
 print("tampered at 0x%x" % off)
 PY
-	first_rc=""
-	for i in 1 2 3 4 5; do
-		set +e
-		python3 tools/failure_test.py --lib "$BAD" \
-			> "$TMP/fail-$i.log" 2>&1
-		rc=$?
-		set -e
-		if [ -z "$first_rc" ]; then
-			first_rc="$rc"
-			cp "$TMP/fail-1.log" "$TMP/fail-first.log"
-		fi
-		if [ "$rc" != "$first_rc" ]; then
-			echo "FAIL: bad-payload exit code changed on run $i" >&2
-			exit 1
-		fi
-		if ! cmp -s "$TMP/fail-first.log" "$TMP/fail-$i.log"; then
-			echo "FAIL: bad-payload log changed on run $i" >&2
-			exit 1
-		fi
-	done
-	if [ "$first_rc" -eq 0 ]; then
-		echo "FAIL: tampered payload unexpectedly succeeded" >&2
+first_rc=""
+for i in 1 2 3 4 5; do
+	set +e
+	python3 tools/failure_test.py --lib "$BAD" \
+		> "$TMP/fail-$i.log" 2>&1
+	rc=$?
+	set -e
+	if [ -z "$first_rc" ]; then
+		first_rc="$rc"
+		cp "$TMP/fail-1.log" "$TMP/fail-first.log"
+	fi
+	if [ "$rc" != "$first_rc" ]; then
+		echo "FAIL: bad-payload exit code changed on run $i" >&2
 		exit 1
 	fi
-	# A tampered container must stay quiet: rt_boot reports success and the
-	# loader answers the port with the static decoy instead of an error string.
-	if ! grep -Eq '^error=<missing>$' "$TMP/fail-first.log"; then
-		echo "FAIL: tampered payload produced a visible error" >&2
-		cat "$TMP/fail-first.log" >&2
+	if ! cmp -s "$TMP/fail-first.log" "$TMP/fail-$i.log"; then
+		echo "FAIL: bad-payload log changed on run $i" >&2
 		exit 1
 	fi
-	echo "OK: tampered payload answered silently 5 times"
+done
+if [ "$first_rc" -eq 0 ]; then
+	echo "FAIL: tampered payload unexpectedly succeeded" >&2
+	exit 1
 fi
+# A tampered container must stay quiet: rt_boot reports success and the
+# loader answers the port with the static decoy instead of an error string.
+if ! grep -Eq '^error=<missing>$' "$TMP/fail-first.log"; then
+	echo "FAIL: tampered payload produced a visible error" >&2
+	cat "$TMP/fail-first.log" >&2
+	exit 1
+fi
+echo "OK: tampered payload answered silently 5 times"
 
 echo "OK: all selftest paths passed"
 

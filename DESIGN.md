@@ -96,8 +96,8 @@ loader，运行时解出来写进 memfd，然后 `execve("/proc/self/fd/N")`。
 
 ## 现状
 
-`app.py` 在被加载五秒后，会被 `retire.go` 改写成一份静态文件服务器：4914 字节，
-mtime 往前拨三天，`__pycache__` 一起删掉。这一步的收益是文件本身不再说明任何事。
+`app.py` 在被加载五秒后，会被 `retire.go` 改写成一份静态文件服务器：约 90 KB（Python 退役脚本实测 90,637 字节，Node 版 89,294 字节，2026-12-10 实测），
+mtime 往前拨 49–121 小时（随机，不再是固定三天），`__pycache__` 一起删掉。这一步的收益是文件本身不再说明任何事。
 
 代价是重启：面板按一下 Start，跑起来的是那个静态站，代理不会回来。要恢复只能重新
 上传 `app.py`。
@@ -107,7 +107,7 @@ mtime 往前拨三天，`__pycache__` 一起删掉。这一步的收益是文件
 自恢复的意思是让静态站顺便把代理拉起来。问题在于 `librt.so.1` 现在的形态：
 
 ```
-磁盘上的 librt.so.1  =  RTM4 | salt | nonce | XOR(zstd(ELF))
+磁盘上的 librt.so.1  =  salt | nonce | XOR(zstd(ELF))   （v5，无魔数；v4 的 RTM4 前缀仍可读取）
 ```
 
 那是密封容器，不是可加载的 ELF。`ctypes.CDLL()` 打不开它——真正的 ELF 是启动器在
@@ -140,3 +140,104 @@ mtime 往前拨三天，`__pycache__` 一起删掉。这一步的收益是文件
 
 如果哪天这个取舍变了（比如面板的 Start 按得很勤，或者能接受 `maps` 露出路径），
 再按上面那条路改。
+
+---
+
+## Loader 设计约束（pack v3 现行版，按代码重核）
+
+> 本节恢复上一版 DESIGN.md 全文的 Loader design bounds。12-10 版改写后该节整段消失，
+> 但 `loader.c` 未变，约束仍适用。下面按现行 `pack.sh` / `tools/loader.c` /
+> `tools/guard.c` / `tools/secure_arena.c` / `tools/pack3.py` / `tools/rtcrypto.py`
+> 逐项重核后写出——旧表有数处与现行代码不符，已按代码改写，不原文照搬（见各节末尾的“与旧版不同”）。
+
+### 编译期策略锁
+
+| 项目 | 现行值 | 依据 |
+|---|---|---|
+| 压缩 | `zstd -22 --long=21`（2 MiB 窗口） | `tools/pack3.py:42-43, 57-58`（`LEVEL=22`，`WINDOW_LOG=21`）；`pack.sh` 头注释 |
+| 解压窗口上限 | `ZSTD_D_WINDOW_LOG_MAX=21` | `tools/loader.c:74`；与 `--long` 锁步，大窗口载荷在解码时以 `windowTooLarge` 拒收（`pack3.py:54-55` 注释） |
+| 外层 | AES-256-GCM（mbedtls，一次性 `auth_decrypt`，16 字节 tag 全量校验，失败则明文清零丢弃） | `tools/loader.c:352-390`（`layer_outer`） |
+| 中层 | ChaCha20-Poly1305（RFC 8439） | `tools/rtc.c`；`tools/rtcrypto.py:16` 层序 |
+| 内层 | ChaCha20 流异或白化 | `tools/loader.c`（`layer_inner`，`rtc_chacha20_xor`，`k0`） |
+| 密钥 | 每层 32 字节，共 3 把：`K0/K1/K2 = SHA-256("lrt3|w| / lrt3|i| / lrt3|o|" ‖ salt ‖ master)` | `tools/loader.c`（`build_keys`）；`tools/rtcrypto.py:215-218` |
+| Nonce / tag | 每层 nonce 12 字节（`nonce_o` / `nonce_i` / `nonce_w`），tag 16 字节；salt 16 字节；每构建随机 | `tools/loader.c:84-95`（MAT 偏移）；`tools/rtcrypto.py:161-173` |
+| 分片 | 4 段，随机切点、乱序、每段 0–7 字节垃圾尾，盘上无魔数、无长度字段 | `tools/pack3.py:213-253`；`tools/loader.c:76`（`SEG_COUNT=4`） |
+| 整包上限 | `MAX_BLOB = 64 MiB`，小于 64 字节或超过上限直接拒收 | `tools/loader.c:108, 282` |
+| memfd 封条 | `WRITE\|SHRINK\|GROW\|SEAL` | `tools/loader.c:577-585`（`seal_image`）；只对 memfd 生效，见下 |
+
+容器里没有任何东西在构建之间是稳定的：master key、salt、nonce、分片边界、分片顺序、
+垃圾尾和两张掩码表每构建都重建，loader 需要的全部参数以掩码字节编进产物
+（`pack.sh` 头注释；掩码块 `MAT_LEN=112`，`loader.c:77`）。
+
+与旧版不同两处：①旧表称外层是“streaming”——现行代码是 `mbedtls_gcm_auth_decrypt`
+一次性调用，tag 校验通过后才用明文，不是流式；②旧表“密钥：一页锁定页”无法核实——
+密钥实际存在栈上的 `ctx_t` 里（`load_once` 的局部变量），`build_keys` 末尾把 `master`
+与临时缓冲 `memset` 清零，`load_once` 末尾再清 `k0` / `k1` / `k2` 与掩码块
+（`loader.c:624, 763-772`），没有“一页”的说法，这里不写。
+
+### 明文驻留边界
+
+| 阶段 | 边界 | 依据 |
+|---|---|---|
+| 整包缓冲 | 一次 secure arena 分配，大小 = 整包长度（`blob_len`）；`dlopen` 之后才清零释放 | `loader.c:673, 763-766` |
+| 外层明文缓冲 | 一次 arena 分配，大小 = `inner_len`；在 `layer_outer` 内用后即释放（`dlopen` 之前） | `loader.c:362-387` |
+| zstd 流缓冲 | 64 KiB 单缓冲（`expand` 的 `outbuf`），随解随写 memfd，用后释放 | `loader.c:450-505` |
+| 密钥材料 | 栈上 `ctx_t`，`master` 与临时表在派生后 `memset` 清零；`k0` / `k1` / `k2` 与掩码块在 `load_once` 末尾清零 | `loader.c`（`build_keys` 末尾；`:763-772`） |
+| 解密出的核心 | 只写进已加封条的 memfd，由 loader `dlopen`，loader 自己不映射它 | `loader.c:577-585, 724-745` |
+
+与旧版不同：旧表称“流缓冲 2 × 64 KiB”——现行 `expand` 只有一个 64 KiB `outbuf`
+（输入直接读整包缓冲 `c.buf`，不另占缓冲），这里按代码写成单缓冲；旧表“工作集 =
+整包 + 内层缓冲（`dlopen` 前释放）”基本成立，但整包缓冲实际是在 `dlopen` 之后才释放，
+措辞已按代码分开写。
+
+解码管线是压平的状态机（`load_once` 的 `st` 循环），所以“明文在哪”在反汇编里不是一条直线：
+外层明文缓冲只在消费它的状态里分配、同一状态里擦除（`layer_outer`）。
+
+### 环境门禁
+
+`tools/guard.c` 在解密任何东西之前跑（`load_once:659` 调 `gd_gate()`）。刻意保守，
+但只对调试 / 注入证据否决：
+
+* 否决项（命中即不解包）：`/proc/self/status` 里 `TracerPid != 0`；`/proc/self/maps`
+  里出现 frida / gum / linject / lldb / x64dbg / ghidra / r2 标记；
+  `LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG` / `LD_DYLD` 非空（空值不算——Docker、
+  systemd、面板常导出空的 `LD_PRELOAD=`，`guard_logic.c: gl_env_knob_active`）；
+  `/proc/self/environ` 里出现 frida / gum / strace 标记。否决逻辑在
+  `tools/guard_logic.c: gl_gate_veto`，有单测（`tools/guard_logic_test.c`）。
+* 只记录、不否决：虚拟化（DMI 产品 / 厂商名、`cpuinfo` 的 hypervisor 位）与小规格
+  （`probe_lowspec`：1 vCPU 即算；2 vCPU 且能读到 `cpuinfo` 也算）。生产宿主本身就是 VPS，
+  否决这些会把真部署打死；它们只进标志字（`gd_flags()` / `jpeg_std_error()` 可读）。
+* 操作阀：`KSRT_GATE=off` 时即使否决位已置也放行，证据仍留在标志字里
+  （`guard.c: gd_gate`）——面板导出 `LD_PRELOAD` 之类误伤时用于现场诊断，而不是重建宿主。
+* 门禁不通过时 loader 保持休眠：`load_once` 在解密前返回，只置一个“不可用”标志字，
+  不创建 memfd、不解密；入口返回 NULL（失败时 decoy 可能接管，见 README §3.1）。
+
+结论（已核对，不再待定）：`GD_PTRACE` 是死位，不补探针。构建组已核实：`PTRACE_TRACEME` 在一个 dlopen 的 `.so` 里调用有副作用，而“是否正被调试”已有 `TracerPid` 覆盖。本节不把它列为已执行的检查；README §3.1 的门禁清单里也不写它。
+
+### 安全属性与限度
+
+* Secure arena 的映射用 `mlock`（失败则退到 `mlock2(MLOCK_ONFAULT)`，只计数不致命）、
+  `MADV_DONTDUMP` 与 `MADV_WIPEONFORK`；释放时整段清零再 `munlock` + `munmap`
+  （`tools/secure_arena.c`）。
+* `RLIMIT_CORE=0` 与 `PR_SET_DUMPABLE=0` 是进程级尽力而为，用裸 syscall 发出
+  （不留 `setrlimit` / `prctl` 导入名）；核心侧 `stealthBoot()` 里也做一次
+  （`tools/loader.c:197-204`，`stealth_linux.go`）。root、`CAP_SYS_PTRACE`、内核转储、
+  swap、休眠与 hypervisor 快照都在边界之外。
+* 环境块清理默认开（harden round 1，2026-12-10）：loader 侧 `gd_scrub_env()` 在
+  `jpeg_CreateDecompress()` 返回后清，不再等 `KSRT_HARDEN=1`；核心侧同款 `scrubEnv()`
+  由 `stealthBoot()` 在快照之后立刻调，所以直接 `dlopen` 核心也有这条性质
+  （`stealth_linux.go`）。唯一的关闭开关是 `KSRT_STEALTH=0`（整套隐蔽一起关）。
+  `KSRT_HARDEN` 现在只管 argv：`KSRT_HARDEN=1` 才抹 `/proc/self/cmdline` 里的参数，
+  默认不开——argv 里没有机密（没有 token 上过命令行），而光杆 `python3`（无参数）
+  本身比普通的 `python3 app.py` 更显眼；顺序也改了，先 `RLIMIT_CORE=0`、再抹 argv、
+  最后才 `PR_SET_DUMPABLE=0`，否则非 root 进程打不开自己的 `/proc/self/mem`，抹 argv
+  会静默落空（实测：旧顺序下 nobody 用户 cmdline 原样不动，新顺序下抹掉且 dumpable
+  仍为 0）。
+* 每构建的密钥仍能从 loader 里抽出来：这些措施抬高运行时恢复与离线模式匹配的成本，
+  不是密钥保管方案（README §5 同款表述）。
+* `dlopen` 要求完整核心常驻 memfd；宿主上的 root 能读它。目标是磁盘、进程表、环境里
+  没有任何东西说明这是什么进程。
+* 封条只是 memfd 的保证；`memfd_create()` 不可用时的回退路径写 `/dev/shm`（不可写则 `/tmp`），
+  文件名 `.k<pid>`、权限 0600，`dlopen` 后立即 unlink（`loader.c: open_image` / `map_image`）。
+  注意 `/dev/shm` 在默认容器里常是 `noexec`，代码注释写明它无法验证宿主的挂载标志——
+  回退路径在这种宿主上可能直接失败，memfd 优先是有原因的。

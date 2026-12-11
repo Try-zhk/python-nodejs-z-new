@@ -205,7 +205,10 @@ func TestReasonPhrase301(t *testing.T) {
 	}
 }
 
-// A malformed Host must not produce a 301 with an empty Location.
+// A malformed Host must not produce a 301 with an empty Location -- and
+// must not fall through to the homepage either. Without a Host the redirect
+// cannot be built, so nginx answers 400; the same URL must not come back
+// 200 just because the redirect was skipped.
 func TestRedirectNeedsHost(t *testing.T) {
 	s := &runtimeState{port: 3000, subPath: "zhkarc"}
 	req := &requestHead{
@@ -215,7 +218,31 @@ func TestRedirectNeedsHost(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	bw := bufio.NewWriter(&buf)
-	if s.redirectIndex(bw, req, false) {
-		t.Fatalf("redirected without a Host header")
+	if !s.redirectIndex(bw, req, false) {
+		t.Fatalf("a Host-less /index.html produced no response at all")
+	}
+	_ = bw.Flush()
+	resp := buf.String()
+	if got := statusLine(resp); !strings.Contains(got, " 400 ") {
+		t.Fatalf("Host-less /index.html = %q, want 400", got)
+	}
+	if strings.Contains(resp, "Location:") {
+		t.Fatalf("Host-less /index.html carried a Location header:\n%s", resp)
+	}
+
+	// The same through the full router: no Host, no 200.
+	raw := "GET /index.html HTTP/1.1\r\n\r\n"
+	req2, err := parseRequestHead([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse Host-less request: %v", err)
+	}
+	buf.Reset()
+	bw2 := bufio.NewWriter(&buf)
+	if keep := s.respond(bw2, req2, false); keep {
+		t.Fatalf("Host-less /index.html kept the connection open")
+	}
+	_ = bw2.Flush()
+	if got := statusLine(buf.String()); !strings.Contains(got, " 400 ") {
+		t.Fatalf("router: Host-less /index.html = %q, want 400", got)
 	}
 }

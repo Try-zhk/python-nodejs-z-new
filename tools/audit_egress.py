@@ -1,5 +1,7 @@
 """What does this deployment connect to, from the host's point of view?
 
+手动运行，不进 CI。
+
 A hosting provider does not curl the site to decide whether to act. It watches
 the container's outbound connections, because that is what a network policy,
 a flow log or a simple `ss` on the node already shows. This script asks the

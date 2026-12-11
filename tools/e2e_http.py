@@ -1,5 +1,7 @@
 """End-to-end HTTP checks against the real built core.
 
+手动运行，不进 CI。
+
 Loads build/check-core.dll (the c-shared artifact produced by `go build
 -buildmode=c-shared`), starts the runtime on a local port, and issues the
 requests a crawler or a reviewer would issue. Every assertion here is a

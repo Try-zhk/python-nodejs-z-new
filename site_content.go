@@ -34,7 +34,7 @@ type pageSlug struct {
 // a sitemap whose dates disagree with the pages it lists is a generated one.
 func (s *runtimeState) contentPages() []pageSlug {
 	id := s.site()
-	now := time.Now()
+	now := id.anchor()
 	dates := id.postDates(now, 5)
 
 	pages := make([]pageSlug, 0, len(dates)+2)
@@ -94,7 +94,7 @@ func (s *runtimeState) pageFor(path string) (pageSlug, bool) {
 // the pages themselves report.
 func (s *runtimeState) sitemap(host string) []byte {
 	id := s.site()
-	now := time.Now()
+	now := id.anchor()
 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)

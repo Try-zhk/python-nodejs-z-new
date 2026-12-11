@@ -124,7 +124,13 @@ func (r *rateLimiter) allow(addr string) bool {
 }
 
 // clientKey reduces a net.Addr to the address a rate limit is keyed on. nginx
-// keys on $binary_remote_addr, which is the address without the port.
+// keys on $binary_remote_addr, which is the address without the port. IPv6
+// addresses are aggregated to their /64: a host that rotates addresses
+// inside its own /64 would otherwise wash the limit clean with every
+// rotation, and a /64 is the smallest prefix one deployment is normally
+// given. A ::ffff:1.2.3.4 address is reduced to the v4 address first, so a
+// v4 client that arrives over a v6 socket is counted as itself -- the same
+// reduction Python's ipaddress module does, not a hand-rolled expansion.
 func clientKey(conn net.Conn) string {
 	if conn == nil {
 		return ""
@@ -133,10 +139,18 @@ func clientKey(conn net.Conn) string {
 	if addr == nil {
 		return ""
 	}
-	if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+	host := addr.String()
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
 		return host
 	}
-	return addr.String()
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
 
 // headerTooMany reports whether the request carries more headers than nginx

@@ -1,5 +1,7 @@
 """A fresh deployment: two files, a start, and everything else arrives.
 
+手动运行，不进 CI。
+
 This is the path a user takes. A directory holds only the launcher; the first
 boot fetches the sealed key and the two modules from the pack, renames them to
 sonames, and backdates the mtime. The decisive check is the last one: the key

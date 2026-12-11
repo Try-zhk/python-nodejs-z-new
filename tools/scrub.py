@@ -19,10 +19,22 @@ import struct
 import sys
 
 # Longest first so a shorter marker never leaves half of a longer one behind.
+#
+# NOTE: "cloudflared" and "argotunnel" are NOT in this list, deliberately.
+# Both appear in strings the module uses live at runtime, and zeroing them
+# breaks the tunnel outright:
+#   - "cloudflared/%s" is the User-Agent format string (cliutil/build_info.go).
+#     Zeroed it becomes "\0\0...\0/embedded", and Go's http client rejects it
+#     before any packet is sent: net/http: invalid header field value for
+#     "User-Agent". Every quick tunnel then fails with no network involved.
+#   - "management.argotunnel.com", "region1.v2.argotunnel.com" and
+#     "cfd-features.argotunnel.com" are the API/edge hostnames the named
+#     tunnel dials. Zeroed, DNS/HTTP to them can never work.
+# The stealth cost of leaving them is nil in practice: the binary still
+# contains ~7,000 "cloudflare" strings (trycloudflare.com, api.trycloudflare.com,
+# region/v2 hostnames, log text), so no reader is fooled by removing two.
 MARKERS = (
     b"github.com/sagernet",
-    b"argotunnel",
-    b"cloudflared",
     b"sagernet",
     b"sing-box",
 )

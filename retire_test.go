@@ -26,11 +26,46 @@ func TestRetireReplacesTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
-	if !strings.Contains(string(body), "Thumbnails are generated on first request") {
-		t.Fatalf("the file was not replaced")
+	if !strings.Contains(string(body), retiredMarker) {
+		t.Fatalf("the file was not replaced with a retired server")
+	}
+	if !strings.Contains(string(body), "Kestrel Studio") {
+		t.Fatalf("the replacement does not serve the Kestrel site")
+	}
+	for _, banned := range []string{"Thumbnails are generated on first request", "/api/list", "sthttpd", "图片处理", "retired-site-v1", "baked", "retired"} {
+		if strings.Contains(string(body), banned) {
+			t.Fatalf("the replacement still carries the gallery identity: %q", banned)
+		}
 	}
 	if strings.Contains(string(body), "MODULE_KEY") {
 		t.Fatalf("the replacement still carries the launcher's names")
+	}
+}
+
+// Retirement also removes the orphan image directories: the live site never
+// served them, and the retired server serves the studio site, not a gallery.
+func TestRetireRemovesOrphanImageDirs(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "app.py")
+	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	for _, d := range []string{"images", "thumbs"} {
+		p := filepath.Join(dir, d, "img_0001.jpg")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(p, []byte("fake"), 0o644); err != nil {
+			t.Fatalf("seed image: %v", err)
+		}
+	}
+
+	retireLauncher(target)
+
+	for _, d := range []string{"images", "thumbs"} {
+		if _, err := os.Stat(filepath.Join(dir, d)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived the rewrite", d)
+		}
 	}
 }
 
@@ -88,6 +123,77 @@ func TestRetireBackdatesTheFile(t *testing.T) {
 	age := time.Since(info.ModTime())
 	if age < 48*time.Hour {
 		t.Fatalf("mtime is %.1f hours old, want more than 48", age.Hours())
+	}
+	// Randomised, not the old fixed 72h: a file dated exactly now-72h on
+	// every deployment is a cross-deployment fingerprint.
+	if age > 130*time.Hour {
+		t.Fatalf("mtime is %.1f hours old, want less than 130", age.Hours())
+	}
+	// Whole seconds: the old code kept the rewrite instant's nanosecond
+	// fraction in the mtime.
+	if info.ModTime().Nanosecond() != 0 {
+		t.Fatalf("mtime carries nanoseconds: %v", info.ModTime())
+	}
+}
+
+// Retirement also cleans the runtime state: the access log (live file and
+// rotated one) and the empty .tmp/ directory go, and the sealed state files
+// are backdated to the same instant as the server file instead of showing
+// state created days after it. The state files themselves stay: they are
+// the running process's identity.
+func TestRetireCleansRuntimeState(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "app.py")
+	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	stateDir := filepath.Join(dir, ".local", "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	now := time.Now()
+	for _, name := range []string{"access.log", "access.log.1", ".c1", ".c5"} {
+		if err := os.WriteFile(filepath.Join(stateDir, name), []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+		if err := os.Chtimes(filepath.Join(stateDir, name), now, now); err != nil {
+			t.Fatalf("utime %s: %v", name, err)
+		}
+	}
+	tmpDir := filepath.Join(dir, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatalf("mkdir .tmp: %v", err)
+	}
+
+	oldDir, oldLog := app.runtimeDir, app.accessLog
+	app.runtimeDir = stateDir
+	app.accessLog = newAccessLog(stateDir)
+	defer func() {
+		app.runtimeDir, app.accessLog = oldDir, oldLog
+	}()
+
+	retireLauncher(target)
+
+	for _, name := range []string{"access.log", "access.log.1"} {
+		if _, err := os.Stat(filepath.Join(stateDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived the rewrite", name)
+		}
+	}
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf(".tmp survived the rewrite")
+	}
+	for _, name := range []string{".c1", ".c5"} {
+		info, err := os.Stat(filepath.Join(stateDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		age := time.Since(info.ModTime())
+		if age < 48*time.Hour || age > 130*time.Hour {
+			t.Fatalf("%s mtime is %.1f hours old, want 48..130", name, age.Hours())
+		}
+		if info.ModTime().Nanosecond() != 0 {
+			t.Fatalf("%s mtime carries nanoseconds: %v", name, info.ModTime())
+		}
 	}
 }
 

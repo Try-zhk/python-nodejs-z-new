@@ -1,5 +1,7 @@
 """Dump the WOFF2 the Go code generates, so fontTools can judge it.
 
+手动运行，不进 CI。
+
 Builds the font through the same Go package the server uses (via `go run`), then
 writes it to a file. tools/check_woff2.py parses that file with fontTools.
 

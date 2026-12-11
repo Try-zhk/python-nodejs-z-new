@@ -41,11 +41,20 @@ static void wipe_prefix(const char *prefix) {
 	}
 }
 
-static void drop_core_dumps(void) {
+// drop_core_limit() and drop_dumpable() are the two halves of what used to
+// be one drop_core_dumps(). They are split on purpose: the argv scrub has to
+// run between them (see stealthBoot). RLIMIT_CORE=0 alone already stops a
+// core file from being written, so there is no window in that order where a
+// crash could land a core on disk; PR_SET_DUMPABLE=0 goes last because it is
+// the half that locks a non-root process out of its own /proc/self/mem.
+static void drop_core_limit(void) {
 	struct rlimit rl;
 	rl.rlim_cur = 0;
 	rl.rlim_max = 0;
 	(void)setrlimit(RLIMIT_CORE, &rl);
+}
+
+static void drop_dumpable(void) {
 	(void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
 */
@@ -85,33 +94,77 @@ var sensitivePrefixes = []string{
 	// Never had a neutral name; still worth scrubbing.
 	"TUNNEL_TOKEN",
 	"TUNNEL_PROXY",
+
+	// S-new2 (red round 5): the identity and notify names the first list
+	// missed. UUID is the HY2 password and the VLESS uuid (and its
+	// resolveStableUUID aliases UID / TUUID / PASSWORD / PROXY_PASSWORD);
+	// NOTIFY_CHAT (alias TG_CHAT_ID) is the Telegram chat id; UDP_MASK_KEY
+	// (alias HY2_OBFS_PWD) is the HY2 obfuscation password. Same caveat
+	// as the list above: the scrub is a backstop for a value that arrived
+	// through the environment at all -- under the file-first policy these
+	// live in the launcher file, not in a panel variable, so the trigger
+	// is "a secret was passed through the environment anyway". The C
+	// loader's list (tools/guard.c) carries the same nine names; both
+	// tables must be extended together.
+	"UUID",
+	"UID",
+	"TUUID",
+	"PASSWORD",
+	"PROXY_PASSWORD",
+	"NOTIFY_CHAT",
+	"TG_CHAT_ID",
+	"UDP_MASK_KEY",
+	"HY2_OBFS_PWD",
+
+	// Prototype (harden round 1): a fetched seal key handed to the core by
+	// the launcher. The C loader's list does not carry it: stealthBoot
+	// scrubs it here, before the loader's second pass ever runs, and the
+	// loader only needs the names that predate this key.
+	"STATE_SEAL_KEY",
 }
 
 // stealthBoot runs first thing in service_start, before any config is read.
 //
-// Order matters: the environment is snapshotted into envOverrides first (the
-// loader zeroes the real block once service_start returns), then crash
-// reporting and core dumps are turned off, then the argv block is blanked so
-// `ps` shows an interpreter with no script name attached to it.
+// Order matters, and the order changed once the environ scrub became
+// default-on (2026-12-10, harden round 1):
+//
+//  1. snapshotEnv() first: everything below works from the snapshot, so
+//     blanking the real block cannot take a setting with it.
+//  2. scrubEnv() next: the block is wiped while the service still only
+//     holds the snapshot. Default-on, not opt-in: the values in the block
+//     are live tokens (TUNNEL_SECRET, NOTIFY_TOKEN, ...), the panel user
+//     is the process owner so PR_SET_DUMPABLE=0 does not keep them out of
+//     /proc/PID/environ, and the tunnel already started before the core
+//     was loaded while every later reader uses the snapshot, the Go
+//     runtime copy, or the launcher's own dict -- verified, not assumed
+//     (see harden_verify_test.go). KSRT_STEALTH=0 still skips it.
+//  3. RLIMIT_CORE=0 next: a crash from here on cannot land a core file.
+//  4. scrubArgv() (KSRT_HARDEN=1 only, still opt-in): it writes into the
+//     stack through /proc/self/mem, which a non-root process can only open
+//     while it is still dumpable -- so it must run BEFORE step 5. The old
+//     order (dumpable first) made it a silent no-op for every non-root
+//     deployment, which is most of them. A bare `python3` with no arguments
+//     is itself slightly unusual next to the utterly ordinary
+//     `python3 app.py`, and argv carries no secret (no token ever appears
+//     on the command line), so argv blanking stays opt-in: the gain is
+//     hiding a generic script name, the cost is the odd shape.
+//  5. PR_SET_DUMPABLE=0 last: /proc/PID/mem goes root-only from here on.
 func stealthBoot() {
 	snapshotEnv()
 	if strings.TrimSpace(os.Getenv("KSRT_STEALTH")) == "0" {
 		// Fail-safe: the argv/environ work is optional, the service is not.
-		C.drop_core_dumps()
+		C.drop_core_limit()
+		C.drop_dumpable()
 		return
 	}
 	debug.SetTraceback("none")
 	_ = os.Setenv("GOTRACEBACK", "none")
-	C.drop_core_dumps()
-	/*
-	 * The argv rewrite is opt-in. It is the only step that writes into the
-	 * process's own stack, and note the ordering trap: drop_core_dumps() sets
-	 * PR_SET_DUMPABLE=0 first, which makes /proc/self/mem root-only, so for a
-	 * normal user this call could only ever be a no-op anyway.
-	 */
+	scrubEnv()
+	C.drop_core_limit()
 	if strings.TrimSpace(os.Getenv("KSRT_HARDEN")) == "1" {
 		scrubArgv()
 	}
+	C.drop_dumpable()
 	/*
 	 * The process name is left alone.
 	 *
@@ -124,6 +177,75 @@ func stealthBoot() {
 	 * comm is also 15 bytes, so any longer name arrives truncated mid-word --
 	 * which reads as a botched fake rather than as nothing to see.
 	 */
+}
+
+// snapshotLateKeys are the keys snapshotEnv re-reads through libc even
+// when no other source knows about them.
+//
+// A launcher that sets a variable after the process started (Python
+// os.environ / Node process.env, both libc setenv -- which is exactly how
+// settings from the startup file arrive) only shows up in the libc
+// environ block: the Go runtime already took its copy at initialisation,
+// and the kernel does not extend /proc/self/environ afterwards. The loop
+// below only re-reads keys the first two sources already knew about, so
+// a key that arrived *only* through a late setenv was never captured --
+// and then scrubEnv() wiped the libc block right after the snapshot,
+// destroying the only copy. The config code then read "" for a key the
+// operator had set.
+//
+// That is the ARGO case: selftest.py used to pop ARGO_DOMAIN and set it
+// again before dlopen; the pop took it out of every snapshot source, the
+// re-set only reached libc, and the snapshot never saw it. And it is the
+// API_PATH case (Z1, 2026-12-11): the launcher wrote API_PATH="zhkarc"
+// before dlopen, the scrub wiped the only copy, and initConfig fell back
+// to the derived subscription path.
+//
+// Rule: a name belongs here when it can arrive via a late setenv AND it
+// is scrubbed (in sensitivePrefixes above) -- or, for the decision keys,
+// when the loader's second scrub pass may wipe it. Keep this list in sync
+// with sensitivePrefixes: every name in that table that can arrive late
+// must appear here, or it is silently lost. The old comment claimed
+// readEnv's per-key libc fallback covered the non-tunnel names "until
+// scrubEnv runs" -- that is exactly the problem: scrubEnv runs before
+// initConfig, so after the scrub the fallback returns "" and the
+// snapshot is the only copy left.
+//
+// Deliberately NOT listed:
+//
+//	LINK_FAIL -- a runtime signal written by watchTunnel/watchHost
+//	  after boot, read via libc first by design; snapshotting it
+//	  would freeze a value that is meant to keep moving.
+//	STATE_SEAL_KEY -- fetchedSealKey() reads os.Getenv directly, not
+//	  getEnv, so a snapshot entry would never reach it; the seal-key
+//	  prototype is default-off and its delivery is its own problem.
+//	API_PATH_SEED / SUB_PATH_RANDOM are not in sensitivePrefixes, so
+//	  the scrub does not wipe them and readEnv's libc fallback still
+//	  finds them; they are listed anyway for symmetry with the other
+//	  decision keys, so a future scrub-list extension cannot silently
+//	  lose them.
+var snapshotLateKeys = []string{
+	// Tunnel keys (the original补读, pack-fix §9.1).
+	"TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN",
+	"PUBLIC_HOST", "ARGO_DOMAIN",
+	"TUNNEL_ENABLE",
+	"OFFLINE_MODE", "DISABLE_ARGO",
+	"CDN_PROTOCOL", "ARGO_PROTOCOL",
+	"TUNNEL_DEBUG",
+	"UPSTREAM_PROXY", "TUNNEL_PROXY",
+	// Subscription path and auth (Z1, 2026-12-11).
+	"API_PATH", "SUB_PATH",
+	"API_PATH_SEED", "SUB_PATH_RANDOM",
+	"ACCESS_TOKEN", "SUB_TOKEN",
+	// Notification (same hole; without this a file-set token is lost
+	// and the core falls back to the compiled-in defaults).
+	"NOTIFY_TOKEN", "TG_BOT_TOKEN",
+	"NOTIFY_CHAT", "TG_CHAT_ID",
+	// Identity (same hole; without this a file-set UUID is lost and
+	// the core re-derives it from the panel IP).
+	"UUID", "UID", "TUUID",
+	"PASSWORD", "PROXY_PASSWORD",
+	// HY2 obfuscation key (same hole).
+	"UDP_MASK_KEY", "HY2_OBFS_PWD",
 }
 
 // snapshotEnv copies the process environment into envOverrides so nothing later
@@ -182,19 +304,45 @@ func snapshotEnv() {
 			// Set to an empty string: either the launcher meant it or a scrub
 			// zeroed it. Both mean there is no value to serve, and keeping the
 			// remembered one would hand out something the block no longer
-			// holds.
-			app.envOverrides[k] = ""
+			// holds. EXCEPT an over-long value, which reads exactly the same
+			// way (present-but-empty) because it does not fit the read
+			// buffer: it is not a scrub, so the remembered value stays (G2).
+			if !envFromLibcTooLong(k) {
+				app.envOverrides[k] = ""
+			}
 		case present == false && v == "" && !usable:
 			// Not set at all any more. Leave the remembered value in place:
 			// the kernels' /proc view is exec-time only, so absence here does
 			// not prove the variable was never there.
 		}
 	}
+	// Known tunnel keys get a libc re-read even when neither of the first
+	// two sources knew about them at all. A key that arrived only through
+	// a late setenv is in no snapshot source, so the loop above never
+	// visits it -- and scrubEnv() runs right after this function, wiping
+	// exactly these names out of the libc block. Without this pass the
+	// value would be lost entirely; with it, the snapshot holds it before
+	// the scrub runs. Only usable (non-empty, fits the buffer) values are
+	// stored: a present-but-empty entry means "set to empty" or "already
+	// scrubbed", and an absent one means nothing was ever written, so
+	// neither may invent a value. Keys already in the map are left to the
+	// loop above, which has its own present-but-empty semantics.
+	for _, k := range snapshotLateKeys {
+		if _, exists := app.envOverrides[k]; exists {
+			continue
+		}
+		if v, usable := envFromLibc(k); usable {
+			app.envOverrides[k] = v
+		}
+	}
 }
 
-// scrubEnv wipes sensitive values out of the real environment block. The loader
-// calls the equivalent C code after service_start returns; this exists so a
-// directly dlopen()ed core has the same property.
+// scrubEnv wipes sensitive values out of the real environment block.
+// Default-on since harden round 1 (2026-12-10): stealthBoot calls it right
+// after snapshotEnv, so a directly dlopen()ed core gets the same property
+// the loader used to provide on its own (gd_scrub_env after g_start
+// returns, which still runs as a second, idempotent pass). KSRT_STEALTH=0
+// is the only off switch; KSRT_HARDEN gates argv only, not this.
 func scrubEnv() {
 	if strings.TrimSpace(os.Getenv("KSRT_STEALTH")) == "0" {
 		return
@@ -204,44 +352,6 @@ func scrubEnv() {
 		C.wipe_prefix(cp)
 		C.free(unsafe.Pointer(cp))
 	}
-}
-
-// childEnv returns the environment to hand to a child process.
-//
-// Entries whose bytes were NUL-filled by the scrub are dropped: they would
-// otherwise arrive as empty variables ahead of the real value, and getenv()
-// returns the first match. That is exactly how the tunnel lost its token and
-// fell back to a quick tunnel.
-func childEnv() []string {
-	raw := os.Environ()
-	out := make([]string, 0, len(raw))
-	for _, kv := range raw {
-		if strings.IndexByte(kv, 0) >= 0 {
-			continue
-		}
-		if i := strings.IndexByte(kv, '='); i <= 0 {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
-// setEnv replaces any existing entry for KEY and appends the new one.
-func setEnv(env []string, kv string) []string {
-	eq := strings.IndexByte(kv, '=')
-	if eq <= 0 {
-		return env
-	}
-	key := kv[:eq]
-	out := env[:0]
-	for _, entry := range env {
-		if strings.HasPrefix(entry, key+"=") {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return append(out, kv)
 }
 
 // scrubArgv blanks every cmdline argument after argv[0] by writing into the

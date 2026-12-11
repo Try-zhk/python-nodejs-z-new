@@ -108,8 +108,14 @@ def main() -> int:
     src = Path(args.src).resolve()
     token = os.environ.get("EDGE_TOKEN", "").strip()
     if not token and not args.dry_run:
-        print("EDGE_TOKEN is not set; nothing to push", file=sys.stderr)
-        return 0
+        # Exit 2, not 0: a missing credential is a misconfiguration, and a
+        # silent success here used to let CI go green while the pack kept
+        # serving the previous build. --dry-run still succeeds without a
+        # token: it only builds the manifest and never pushes.
+        print("EDGE_TOKEN is not set; refusing to publish the pack "
+              "(exit 2: missing credential, not a successful no-op)",
+              file=sys.stderr)
+        return 2
 
     manifest = build_manifest(src, args.repo, args.branch)
     for a in manifest["assets"]:

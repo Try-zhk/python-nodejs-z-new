@@ -1,13 +1,14 @@
 """Kill the Go runtime and watch the port come back.
 
-The supervisor exists for one scenario: the core dies while the interpreter
-survives. A logic test proves the decision is right; this proves the recovery
-actually happens.
-
-The core is loaded into a child Python process that runs the real launcher
-loop, so `respawn()` can re-exec without touching this process. The test then
-stops the runtime through its own ABI (rt1) -- the same call a shutdown makes --
-and checks that the port is listening again a few seconds later.
+The scenario: the core dies while the interpreter survives, leaving a
+process that looks alive with a dead port. The launcher used to supervise
+this (core_alive/respawn), but the Dec-10 rewrite removed the supervisor --
+the main loop now ends in signal.pause() -- so no launcher code does the
+watching any more. What is left to test, and what this tests, is the
+core side of it: that a runtime stopped through its own ABI (rt1, the same
+call a shutdown makes) can be started again in the same process (rt0),
+and the port comes back. The child below implements the poll-and-reboot
+loop inline, because there is no supervisor left to call.
 
 Run: python3 tools/check_recovery.py build/check-core.dll
 """
@@ -30,7 +31,6 @@ CHILD = textwrap.dedent(r'''
     MODE = sys.argv[3]
 
     os.environ["SERVER_PORT"] = str(PORT)
-    os.environ["LINK_MODE"] = "off"
     os.environ["NOTIFY_ON"] = "0"
     os.environ["EXPORT_FILE"] = "0"
     os.environ["KSRT_STEALTH"] = "0"
@@ -44,8 +44,9 @@ CHILD = textwrap.dedent(r'''
     lib.rt2.restype = ctypes.c_char_p
 
     def alive():
-        # Mirrors launcher/app.py core_alive(): read the diag JSON and trust
-        # its "running" field, not the loader flag word.
+        # Read the diag JSON and trust its "running" field, not the loader
+        # flag word: the flag stays non-zero after rt1(), so it cannot tell
+        # "serving" from "not serving".
         raw = lib.rt2()
         if not raw:
             return False
@@ -64,7 +65,8 @@ CHILD = textwrap.dedent(r'''
         time.sleep(1.0)
         lib.rt1()
         print("stopped", flush=True)
-        # The supervisor loop: poll, and re-exec when the runtime is gone.
+        # The poll loop (inline here -- no supervisor left in the launcher):
+        # notice the stopped runtime and reboot in place.
         deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(0.2)
@@ -121,10 +123,10 @@ def main():
 
     check("port is closed after the process exits", wait_port(PORT, 10, False), "")
 
-    # The scenario the supervisor exists for: the runtime stops itself, the
-    # interpreter lives on. rt1() is the same call a shutdown makes, so the
-    # port closes while the process stays up -- which is exactly the state that
-    # used to leave a container "running" with a dead port.
+    # The scenario: the runtime stops itself, the interpreter lives on.
+    # rt1() is the same call a shutdown makes, so the port closes while the
+    # process stays up -- which is exactly the state that used to leave a
+    # container "running" with a dead port.
     child = subprocess.Popen(
         [sys.executable, "-c", CHILD, LIB, str(PORT), "stop"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -136,13 +138,13 @@ def main():
         check("child stopped the runtime", stopped == "stopped", stopped)
 
         # The runtime is down. A process that only waits on a signal would sit
-        # here forever; the supervisor polls, notices, and restarts it.
+        # here forever; the loop polls, notices, and restarts it.
         detected = child.stdout.readline().strip()
-        check("supervisor notices the stopped runtime", detected == "detected",
+        check("loop notices the stopped runtime", detected == "detected",
               detected)
 
         rebooted = child.stdout.readline().strip()
-        check("supervisor restarts the runtime", rebooted == "rebooted", rebooted)
+        check("loop restarts the runtime", rebooted == "rebooted", rebooted)
 
         check("port comes back after the runtime stops",
               wait_port(PORT, 25, True), "recovered")

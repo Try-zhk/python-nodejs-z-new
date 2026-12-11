@@ -1,7 +1,7 @@
 # Runtime Edge Gateway (C-ABI Multi-Arch Edition)
 
 多协议单端口复用网关。核心调度、流量分发与前端伪装封装在一个 Go 编出来的原生库里，
-外层是两个各约四百行的启动器：从 `edge-kit` 拉封装好的 `.bin`，在内存里解开，映射进
+外层是两个启动器（`app.py` 1645 行、约 57 KB；`index.js` 1384 行、约 50 KB，2026-12-10 实测）：从 `edge-kit` 拉封装好的 `.bin`，在内存里解开，映射进
 **Python** 或 **Node.js** 进程。
 
 服务器上只有启动器和依赖声明两个文件，`.bin` 由启动器自己取；构建产物不在服务器上，
@@ -35,14 +35,14 @@
 4. 等 **Publish Release** 变绿
 
 产物会出现在 Release 里，但**不要把它们上传到服务器**——它们应该待在
-`edge-kit`，由 `pykit assets sync` 同步进去，启动器只认识那一个地址。
+`edge-kit`，由 release job 的 `tools/publish_pack.py` 同步进去，启动器只认识那一个地址。
 把产物直接放到服务器上，等于在服务器上留了两个来路不明的 `.bin`。
 
 ### 2. 手动构建参数怎么填
 
 | 输入 | 留空 / 默认 | 作用 |
 |---|---|---|
-| `enable_argo` | 默认开启 | Argo 总开关。关闭后只保留 VLESS-REALITY / Hysteria2 直连节点，订阅里不会出现 `vmess://` |
+| `enable_argo` | 默认关闭（表单默认值 `false`） | Argo 总开关。开启后订阅里会出现 `vmess://`；关闭后只保留 VLESS-REALITY / Hysteria2 直连节点 |
 | `argo_auth` | 留空 | 留空 = **临时 Argo**（quick tunnel，域名每次可能变化）；填 Cloudflare Tunnel token = 固定隧道 |
 | `argo_domain` | 留空 | 临时 Argo 留空即可；固定隧道填 Cloudflare 上配置的公开域名（不要带 `https://`） |
 | `argo_protocol` | `http2` | 一般保持 `http2`；网络特殊时再试 `quic` / `auto` |
@@ -52,11 +52,13 @@
 | `tg_bot_token` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
 | `advanced_json` | 空 | 高级覆盖，不懂就留空；见下方示例 |
 
-**最常见的用法**：只保持 `enable_argo` 开启，其他全部留空，点运行。这样会得到临时 Argo、默认 `/zhkarc` 订阅路径和默认 Telegram 通知。
+> **隧道默认值分三层，别只看一处。**（1）启动器文件顶部的常量全留空就是关（`app.py` / `index.js` 开头注释：“全部留空就是不启用隧道”）；（2）一次手动构建（`workflow_dispatch`）的 `enable_argo` 只影响那一批产物：勾选写 `TUNNEL_ENABLE=1`，取消勾选写 `OFFLINE_MODE=true`，同一值同时写进两处——编译进核心的构建默认值（`BUILD_DEFAULTS_B64`）与密封的 `default.c7`，启动器与核心各读自己那一份才达成一致（`.github/workflows/main.yml:276-293、980-997`）；`push` 构建没有表单输入，两处都不写隧道默认值，所以也是关。（3）运行时进程环境变量优先于上面两层：`OFFLINE_MODE=true` 永远压过开启，`TUNNEL_SECRET` / `PUBLIC_HOST` 非空即开（启动器 `tunnel_requested()`、核心 `tunnelRequested()`，`launcher/app.py:211-244`、`core.go:592-609`）。所以“默认开启 / 默认会拉 / 默认关闭”三种说法都是断章取义：三层默认都是关，只有手动构建勾选了那一批、或运行环境显式开了，隧道才会拉。
+
+**最常见的用法**：只勾选 `enable_argo`，其他全部留空，点运行。这样会得到临时 Argo、默认 `/zhkarc` 订阅路径和默认 Telegram 通知。
 
 **固定 Argo**：填写 `argo_auth` 和 `argo_domain`。长期使用建议固定隧道，因为临时隧道重启后域名可能变化。
 
-**关闭 Argo**：取消勾选 `enable_argo`。构建会写入 `DISABLE_ARGO=true`，只下发直连节点。
+**关闭 Argo**：取消勾选 `enable_argo`。构建会写入 `OFFLINE_MODE=true`，只下发直连节点。不要写 `DISABLE_ARGO=true`：构建实际写入的是 `OFFLINE_MODE=true`；`DISABLE_ARGO` 只是核心侧的旧别名（`core.go:293`），启动器（`tunnel_requested()`）根本不读它，所以它关不掉启动器那边的隧道下载判断——两边不一致时（例如文件里还留着 `TUNNEL_ENABLE=1`），启动器可能照常下载 17 MB 的隧道模块，核心却不用。
 
 **Telegram**：
 
@@ -71,8 +73,8 @@
 {"EDGE_HOST":"1.2.3.4","AS_TAG":"US","NOTIFY_ON":false}
 ```
 
-`cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`。前面的常用输入和 `enable_argo`
-优先于 `advanced_json` 里的同名键。所有构建参数都会写进 `.so`；运行时进程环境变量和
+`cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`。`advanced_json` 后写，
+同名键覆盖前面的常用输入和 `enable_argo`。所有构建参数都会写进 `.so`；运行时进程环境变量和
 `.c7` 仍然优先于构建默认值。
 
 > 每次手动构建都会更新 `latest`。如果只是测试关闭 Argo，注意不要覆盖生产在用的 `latest`。
@@ -108,7 +110,7 @@ pip install -r requirements.txt
 SERVER_PORT=8080 python3 app.py
 ```
 
-`requirements.txt` 只有一条：`zstandard`。启动器要用它解开密封的模块，其余全是标准库。
+`requirements.txt` 有两条：`zstandard`（解开密封的模块）、`cryptography`（AES-256-GCM 解密钥文件，Python 标准库没有 AES，缺了它启动器解不开密钥）。两条都在 `launcher/requirements.txt` 里列明。
 
 第一次启动时，`app.py` 会从 `edge-kit` 下载约 7 MB 的 `cache-<arch>.bin`，
 存成同目录下的文件，之后每次启动直接用它。看到 `Listening at` 就说明拉完了。
@@ -127,15 +129,12 @@ SERVER_PORT=8080 node index.js
 
 `package.json` 声明 `koffi`（加载 C ABI）和 `fzstd`（解压）。
 
-**隧道模块**：默认会拉。不想要就在启动命令里加 `PYKIT_NO_EGRESS=1`，
-启动器连 `fetch-<arch>.bin` 都不下载。
+**隧道模块**：默认不拉。只有要求开隧道时才拉（启动器文件里 `TUNNEL_ENABLE=1`、填了 `TUNNEL_SECRET` / `PUBLIC_HOST`、面板环境变量开了，或用的那批构建在手动构建时勾选了 `enable_argo`；三层默认全是关，见第 2 节开头的分层说明）。不想要就在启动命令里加 `PYKIT_NO_EGRESS=1`，启动器连 `fetch-<arch>.bin` 都不下载。
 
-**启动器自己的变量**（不写进 `.so`）：`PORT` / `SERVER_PORT`、`WORK_DIR`（模块存放目录，
-默认启动器所在目录）、`MODULE_URL`（pack 基址覆盖）、`MODULE_KEY`（64 位十六进制容器密钥）、
-`MODULE_TOKEN`（私有 pack 的 Bearer token）、`LINK_MODE=off`（等同 `PYKIT_NO_EGRESS=1`）。
+**启动器自己的变量**（不写进 `.so`）：`PORT` / `SERVER_PORT`、`WORK_DIR`（模块存放目录，默认 `/tmp/.cache`——`_cache_root()` 依次试 `/tmp/.cache`、`/var/tmp/.cache`、启动器目录下的 `.cache`，第一个建得出且可写的胜出；显式设 `WORK_DIR` 时优先，路径建不出或不可写时回退启动器所在目录）、`MODULE_URL`（pack 基址覆盖）、`MODULE_KEY`（64 位十六进制容器密钥）、
+`MODULE_TOKEN`（私有 pack 的 Bearer token）、`OFFLINE_MODE=true`（关闭隧道，等同 `PYKIT_NO_EGRESS=1`）。
 
-**换了版本怎么办**：删掉目录里的 `cache-*.bin` / `fetch-*.bin`，重启即可，
-启动器会重新拉当前发布的那份。容器格式已升级到 RTM4；旧格式的文件不会被识别，删掉即可。
+**换了版本怎么办**：删掉 `default.c7`（启动器旁边；`.c7` 同名也认，两个都删干净）与数据目录里的 `librt.so.1` / `libnss_files.so.2`（数据目录默认是 `/tmp/.cache`，设了 `WORK_DIR` 就按 `WORK_DIR` 来），再重启，启动器会重新拉当前发布的那份（密钥文件缺失时由 `module_key()` / `fetch_settings()` 重新下载）。不要再按旧名字删 `cache-*.bin` / `fetch-*.bin`：首次启动后 `adopt()` 已经把它们原地改成了 `librt.so.1` / `libnss_files.so.2`，按旧名字删不到东西——只有从未启动过、还没改名的副本才仍叫 `cache-*.bin` / `fetch-*.bin`，那种一并删掉即可。容器格式是 v5（`salt | nonce | XOR(zstd(image))`，无魔数）；v4（`RTM4` 前缀）的文件仍可读取，不用删。
 
 * 翼龙面板：只上传 `app.py` 和 `requirements.txt`，启动命令见下；面板分配的端口会自动读取。
 * 本地测试：`SERVER_PORT=8080` 只是示例，换成你的实际端口。
@@ -207,8 +206,7 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 ## 核心特性
 
 * **跨语言 C-ABI，两个独立模块**
-  * 核心（`cache-<arch>.bin`）编译为 `c-shared`，loader 只导出四个 `jpeg_*` 名字，内部转到
-    `rt0` / `rt1` / `rt2`；隧道（`fetch-<arch>.bin`）是独立 Go 模块，导出 `cf_start` /
+  * 核心（`cache-<arch>.bin`）编译为 `c-shared`，loader 导出五个 `jpeg_*` 名字（`jpeg_CreateDecompress`、`jpeg_destroy_decompress`、`jpeg_mem_src`、`jpeg_std_error`、`jpeg_read_header`，见 `pack.sh:8-9` 与 `tools/exports.map`）；核心内部导出四个 `rt0` / `rt1` / `rt2` / `rt3`（`tools/core_exports.map`；`rt0` 启动、`rt1` 停止、`rt2` 诊断、`rt3` 改写启动脚本），其中 `jpeg_std_error` 只读 loader 自己的标志字，不对应任何 `rt*` 入口；隧道（`fetch-<arch>.bin`）是独立 Go 模块，导出 `cf_start` /
     `cf_stop` / `cf_host` / `cf_probe` / `cf_state`。
   * 两个模块都通吃 **Python 3.7 ～ 3.14+**（内置 `ctypes`）与 **Node.js 16 ～ 22+**（`koffi`）。
   * 模块之间不互相启动：启动器先映射隧道、再映射核心，缺一个另一个照常工作。
@@ -235,7 +233,7 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 
 | 模块 | 文件 | 负责 | 入口 |
 |---|---|---|---|
-| 核心 | `cache-<arch>.bin` | VLESS-REALITY / Hysteria2 监听、单端口复用、伪装站点、订阅、Telegram | `rt0` / `rt1` / `rt2`（loader 外面是 `jpeg_*`） |
+| 核心 | `cache-<arch>.bin` | VLESS-REALITY / Hysteria2 监听、单端口复用、伪装站点、订阅、Telegram | `rt0` / `rt1` / `rt2` / `rt3`（loader 外面是五个 `jpeg_*`，其中 `jpeg_std_error` 只读 loader 标志字） |
 | 隧道 | `fetch-<arch>.bin` | Cloudflare 连接器（quick / fixed） | `cf_start` / `cf_stop` / `cf_host` / `cf_probe` / `cf_state` |
 
 ```
@@ -332,10 +330,10 @@ sing-box 从 v1.14 起确实有 `type: "cloudflared"` 入站（需 `-tags with_c
 
 * 客户端**不在核心里**。它是独立的密封模块（`fetch-<arch>.bin`），启动器在调用核心的
   `jpeg_CreateDecompress()` **之前**就把它起来。先隧道后核心是刻意的：模块启动时要读 token、
-  域名和协议，而核心启动完成后会把环境变量块清零（`ENV_HARDEN=1` 时）。
+  域名和协议，而核心启动完成后会把环境变量块清零（默认就清，见 §3.1；`KSRT_STEALTH=0` 才不清理）。
 * 核心只消费结果：每次生成订阅时读 `PUBLIC_HOST`，非空即认为隧道在线，订阅里据此下发 vmess。
   核心**不下载、不密封、不 `execve`、不监管**任何子进程。
-* 不想要隧道就不起这个模块（`LINK_MODE=off` / `PYKIT_NO_EGRESS=1`）：核心看到 `PUBLIC_HOST`
+* 不想要隧道就不起这个模块（`OFFLINE_MODE=true` / `PYKIT_NO_EGRESS=1`）：核心看到 `PUBLIC_HOST`
   为空，订阅只带直连节点。
 * 域名晚到也没关系：启动器只等几秒，之后由后台线程把 `cf_host()` 的结果写进环境变量，核心在
   下一次刷新时采纳（`adoptRelayHost`）。**只有域名会写进去，服务器 IP 永远不会。**
@@ -443,7 +441,8 @@ python3 app.py
 | 隧道模块 | `fetch-x86.bin` / `fetch-arm.bin` | 同一套封法；`PYKIT_NO_EGRESS=1` 时完全不拉取 |
 
 **启动器只认识一个外部地址**：`Try-zhk/edge-kit` 的 `pykit/assets/lib/`。
-产物存在那里，由 `pykit assets sync` 从构建仓库同步过去（带 sha256 校验）。
+产物存在那里，由 release job 的 `tools/publish_pack.py` 从构建仓库同步过去：它把四个产物与 `default.c7` 推到 `pykit/assets/lib/`，并把每份文件的 sha256 写进 `pykit/assets/assets.json`（`tools/publish_pack.py:55、92`，由 `main.yml:1202-1213` 的 Publish 步骤调用；`EDGE_TOKEN` 为空时 Publish 步骤直接失败退出（M7），不会静默跳过、启动器也不会悄悄继续拉旧包——失败本身就是信号）。
+启动器下载时按 `assets.json` 校验 sha256：每次启动最多拉一次 `assets.json`（与模块同一仓库），对刚下载到的包算 sha256 比对；对不上就丢弃、刷新一次元数据再重下一遍，两次都不对就失败，不把可疑的包写进磁盘；密封配置（`.c7`）对不上则当没拿到。元数据拉不到、或里面没有这一项时按旧行为继续（只在 DEBUG 下记录）。能防的是传输损坏、CDN 新旧包混着、下载了一半的文件；防不住发布仓库本身被改——能换包的人也能换 `assets.json`，校验只是第二道关，不是信任根。
 启动器永远不会知道构建它的仓库叫什么——名字一旦写进启动器，那东西就是
 上传上去、谁都能 `strings` 的。
 
@@ -454,11 +453,12 @@ python3 app.py
 
 * 启动器按 `platform.machine()` / `process.arch` 选架构（`cache-<arch>.bin` / `fetch-<arch>.bin`）。符号名和文件名都是明文：启动器要保持可读，容器的职责只是让文件不像一个 ELF。
 * 两个 `.bin` 外面各有两层封装。`pack3.py` 把 core 先 `zstd --long=21`，再 ChaCha20-Poly1305，再 AES-256-GCM，然后切成四段乱序、各自带垃圾尾巴的数组——这一层在 C 里，启动开销是毫秒级。`seal_module.py` 再把整个 loader 用 `zstd + 一次 64 KiB XOR 流` 封一次。
-* 外层容器（RTM4：`"RTM4" | salt | nonce | XOR(zstd(image))`）故意不用 AEAD。启动器要在纯 Python / 纯 JS 里打开它，逐字节的 ChaCha20 + Poly1305 在 16 MB 模块上要几秒钟，而每次启动都要付；现在是 2048 次 sha256 加按 64 KiB 切片的大整数异或，几十毫秒。**它是混淆，不是加密**——密钥就在启动器里，重复的密钥流也会泄露相同密文块，下面《安全边界》同样适用。
+* 外层容器（v5：`salt | nonce | XOR(zstd(image))`，无魔数；v4 的 `RTM4` 前缀仍可读取）故意不用 AEAD。启动器要在纯 Python / 纯 JS 里打开它，逐字节的 ChaCha20 + Poly1305 在 16 MB 模块上要几秒钟，而每次启动都要付；现在是 2048 次 sha256 加按 64 KiB 切片的大整数异或，几十毫秒。**它是混淆，不是加密**——密钥就在启动器里，重复的密钥流也会泄露相同密文块，下面《安全边界》同样适用。
 * 每个构建重建 master key、salt、三个 nonce、分片边界和顺序，全部以掩码字节编进 loader。`tools/pack3.py` 和 `tools/loader.c` 是同一份布局的两端，`tools/verify_pack.py` 在 CI 里独立解码并比对 sha256，解不回去就构建失败。
-* memfd 名从常见库名里随机挑一个，seal 后 `dlopen("/proc/self/fd/N")`，随后关闭 fd。
-* 解码前先过环境门禁：`TracerPid`、`PTRACE_TRACEME`、`/proc/self/maps` 里的注入模块、`LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG`、environ 里的注入标记。命中就整段不执行，只返回一句通用错误——观察者看到的只是一个“在本机初始化失败”的库。
-* 配置读完之后，`TUNNEL_SECRET` / `ACCESS_TOKEN` / `NOTIFY_TOKEN` / `PUBLIC_HOST` / `API_PATH` 的值在 environ 块里原地清零（旧名的同义变量也一起清），argv 也被抹掉，`/proc/self/cmdline` 只剩解释器。
+* memfd 名（启动器侧）：Node 启动器（`index.js:509-517`）每种两个候选、每次运行随机挑一个（`cache`：`librt.so.1` / `_rt.node`；`fetch`：`libnss_files.so.2` / `_nss.node`）；Python 启动器（`app.py:459-466`）用固定名（`cache` / `lib` 一律 `librt.so.1`，`fetch` 一律 `libnss_files.so.2`，注释写明“名字用真的库名，和磁盘上那份对得上”）——固定名本身是设计，不要改。loader.c 解开核心时另有一套自己的 memfd 名（四个原生扩展名里按 `pid ^ time` 随机挑一个，`loader.c: open_image`），与启动器侧的命名无关。seal 后 `dlopen("/proc/self/fd/N")`，随后关闭 fd。
+* 模块落盘通道由 `LAUNCH_MODE` 定：`auto`（默认，memfd 优先、失败落文件）/`memfd`（钉死 memfd，不可用就报错不落盘）/`file`（直接落文件）。
+* 解码前先过环境门禁：`TracerPid`、`/proc/self/maps` 里的注入模块、`LD_PRELOAD` / `LD_AUDIT` / `LD_DEBUG`、environ 里的注入标记。命中就整段不执行，只返回一句通用错误——观察者看到的只是一个“在本机初始化失败”的库。（`PTRACE_TRACEME` 不在其中：`guard.h` 里虽有 `GD_PTRACE` 位，但现行代码里没有任何探针会置它，是死位，不补探针——见 DESIGN.md 环境门禁一节。）
+* 配置读完之后，`TUNNEL_SECRET` / `ACCESS_TOKEN` / `NOTIFY_TOKEN` / `PUBLIC_HOST` / `API_PATH` 的值在 environ 块里原地清零（旧名的同义变量也一起清；默认就清，`KSRT_STEALTH=0` 才不清理）。argv 另算：仅 `KSRT_HARDEN=1` 时才抹，`/proc/self/cmdline` 只剩解释器。
 
 > **安全边界**：`/proc/<pid>/maps` 仍会显示 `memfd:` 类型，root 仍能读 `/proc/<pid>/mem`。这套东西的目标是让“翻目录、扫字符串、看进程表、拖进 IDA 看 imports 和常量”全部落空，不是防有 root 的平台管理员或专业逆向。
 
@@ -590,7 +590,7 @@ EXPORT_TTL=180                 # 默认 180 秒后删除
  "edge_protocol":"http2","edge_configured":false}
 ```
 
-* `uplink_mode=""` 且 `uplink_err=off` → 隧道被关闭（`OFFLINE_MODE` 或 `LINK_MODE=off`）；
+* `uplink_mode=""` 且 `uplink_err=off` → 隧道被关闭（`OFFLINE_MODE=true`）；
 * `uplink_err=warming` / `stopped` / `download` / `refused` / `load` / `start` → 启动器记录的
   失败原因，服务本身仍然健康，只是没有 vmess；`stopped` 表示客户端起来过又退出了，需要重启容器；
 * `uplink_up=true` 但订阅没有 vmess → 先确认 `uplink_host` 是域名（不是 IP），再查
@@ -662,16 +662,16 @@ GARBLE_LITERALS=1 ./build.sh
 
 ### GitHub Actions 手动构建参数
 
-`workflow_dispatch` 提供 9 个输入：`enable_argo`（默认开启）、`argo_auth`、`argo_domain`、
-`argo_protocol`、`sub_path`、`sub_token`、`tg_chat_id`、`tg_bot_token`、`advanced_json`。
+`workflow_dispatch` 提供 10 个输入：`enable_argo`（默认关闭）、`argo_auth`、`argo_domain`、
+`argo_protocol`、`sub_path`、`sub_token`、`tg_chat_id`、`tg_bot_token`、`hard_literals`、`advanced_json`。
 
-* `enable_argo` 是 Argo 总开关，默认开启；关闭后写入 `DISABLE_ARGO=true`，只保留直连节点，
-  优先级高于 `advanced_json` 里的同名键。
+* `enable_argo` 是 Argo 总开关，默认关闭（表单默认值 `false`，`main.yml:45-49`）；关闭后写入 `OFFLINE_MODE=true`，只保留直连节点；但 `advanced_json` 里同名键后写，会覆盖它。
 * `argo_auth` / `argo_domain` 留空时使用临时 Argo（quick tunnel）；填固定 token 后使用固定隧道。
+* `hard_literals`（默认关闭）：构建时加密 Go 字面量（体积约 3 倍，小内存机器慎开）。
 * `tg_chat_id` / `tg_bot_token` 留空时使用 workflow 内置默认值，不需要先删除再填。
 * `cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`，例如
   `{"EDGE_HOST":"1.2.3.4","AS_TAG":"US"}`。
-* 其余变量也放进 `advanced_json`（JSON 对象，值会转成字符串），同名时前面的常用输入优先。
+* 其余变量也放进 `advanced_json`（JSON 对象，值会转成字符串），同名时 `advanced_json` 里的值优先（后写覆盖）。
 * 关闭 Telegram 通知：`advanced_json` 填 `{"TG_NOTIFY":false}`。
 
 构建步骤把这些值编码成 `BUILD_DEFAULTS_B64`，`build.sh` 生成 `build_defaults_generated.go`
@@ -723,7 +723,7 @@ vmess 入站（应为 `101`，不是 `404`）。
 ├── stealth_linux.go            # 启动时的 argv/env 处理
 ├── launcher/                   # 上传到服务器的就是这里的其中一对
 │   ├── app.py                  # Python 启动器：先起隧道模块，再起核心
-│   ├── requirements.txt        # ↑ 的依赖（zstandard）
+│   ├── requirements.txt        # ↑ 的依赖（zstandard、cryptography）
 │   ├── index.js                # Node.js 启动器
 │   └── package.json            # ↑ 的依赖（koffi、fzstd）
 ├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）

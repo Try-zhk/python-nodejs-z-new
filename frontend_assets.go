@@ -134,7 +134,7 @@ func buildWoff2Subset() []byte {
 	binary.BigEndian.PutUint16(head[18:], 1000)       // unitsPerEm
 	// created / modified are seconds since 1904-01-01. Zero reads as "1970-ish"
 	// to a decoder and produces a warning; a fixed plausible date does not.
-	const epoch1904 = 2082844800 // unix seconds between 1904-01-01 and 1970-01-01
+	const epoch1904 = 2082844800                                // unix seconds between 1904-01-01 and 1970-01-01
 	binary.BigEndian.PutUint64(head[20:], epoch1904+1764547200) // 2025-12-01
 	binary.BigEndian.PutUint64(head[28:], epoch1904+1764547200)
 	binary.BigEndian.PutUint16(head[36:], 0)    // xMin
@@ -194,29 +194,30 @@ func buildWoff2Subset() []byte {
 	// this keeps that true if a table is ever added out of order.
 	sort.Slice(tables, func(i, j int) bool { return tables[i].tag < tables[j].tag })
 
-
 	// Concatenate every table, then compress the whole run with Brotli.
 	//
 	// WOFF2 requires exactly this: one Brotli stream holding all table data
-	// back to back, in directory order. A stream that is not Brotli is rejected
-	// by every decoder, which is what the previous version produced.
-	//
-	// The tables are 4-byte aligned in the stream and the directory records the
-	// ALIGNED length, not the raw one. A decoder rebuilds the sfnt by walking
-	// the directory and summing those lengths; if they do not sum to the
-	// decompressed stream, it rejects the file ("unexpected size for
-	// decompressed font data"). WOFF2's transform is where that padding
-	// normally comes from; with no transform, it has to be written here.
-	aligned := make([][]byte, len(tables))
+	// back to back, in directory order, each table at its TRUE length. There
+	// is no padding in the stream: the decoder sums the directory's
+	// origLengths and requires the decompressed stream to be exactly that
+	// long. The 4-byte alignment SFNT tables need lives in the font the
+	// decoder rebuilds, not in this stream -- an earlier version padded
+	// each table to a multiple of 4 here (head 54 -> 56 in the stream) and
+	// recorded the padded length in totalSfntSize, which fontTools 4.46
+	// rejects outright ("unexpected size for decompressed font data:
+	// expected 230, found 232"). totalSfntSize is the sum of the true
+	// lengths, 230, and the stream is exactly 230 bytes.
 	var raw bytes.Buffer
-	for i, t := range tables {
-		pad := paddedLen(len(t.data)) - len(t.data)
-		buf := make([]byte, len(t.data)+pad)
-		copy(buf, t.data)
-		aligned[i] = buf
-		raw.Write(buf)
+	for _, t := range tables {
+		raw.Write(t.data)
 	}
-	compressed := brotliEncode(raw.Bytes())
+	compressed, err := brotliEncode(raw.Bytes())
+	if err != nil {
+		// No font is better than a corrupt one: a non-Brotli stream
+		// labelled WOFF2 is rejected by every decoder, and the CSS lists
+		// local() first, so the page does not depend on this asset.
+		return nil
+	}
 
 	var out bytes.Buffer
 	out.WriteString("wOF2")
@@ -242,14 +243,17 @@ func buildWoff2Subset() []byte {
 	// transform". loca here is stored as-is, so it needs 0xC0, and a decoder
 	// rejects the whole file otherwise ("the transformLength of the 'loca'
 	// table must be 0").
-	for i, t := range tables {
+	for _, t := range tables {
 		flag := byte(63) // known-tag index 63: the tag follows in full
 		if t.tag == "loca" || t.tag == "glyf" {
 			flag |= 0xC0
 		}
 		out.WriteByte(flag)
 		out.WriteString(t.tag)
-		putBase128(&out, uint32(len(aligned[i])))
+		// origLength is the table's true length, and the true lengths sum
+		// to totalSfntSize: the stream carries no padding, so the decoder
+		// takes exactly this many bytes per table.
+		putBase128(&out, uint32(len(t.data)))
 	}
 
 	out.Write(compressed)
@@ -265,17 +269,23 @@ func buildWoff2Subset() []byte {
 // a few hundred bytes, so the difference from a lower quality is invisible in
 // both size and time, and matching the reference tool keeps the output looking
 // like every other WOFF2 on the web.
-func brotliEncode(b []byte) []byte {
+//
+// A failure returns an error, not the raw input: the spec requires the stream
+// to be Brotli, so the uncompressed bytes are not valid input at all, and a
+// caller that served them as a font would ship a file every decoder rejects.
+// Unreachable in practice (bytes.Buffer writes do not fail), but the contract
+// has to say so.
+func brotliEncode(b []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w := brotli.NewWriterOptions(&buf, brotli.WriterOptions{Quality: 11})
 	if _, err := w.Write(b); err != nil {
 		_ = w.Close()
-		return b // unreachable in practice; returning the raw run is still valid input
+		return nil, err
 	}
 	if err := w.Close(); err != nil {
-		return b
+		return nil, err
 	}
-	return buf.Bytes()
+	return buf.Bytes(), nil
 }
 
 func putU16(b *bytes.Buffer, v uint16) {
@@ -289,8 +299,6 @@ func putU32(b *bytes.Buffer, v uint32) {
 	binary.BigEndian.PutUint32(t[:], v)
 	b.Write(t[:])
 }
-
-func paddedLen(n int) int { return (n + 3) &^ 3 }
 
 // putBase128 writes the WOFF2 UIntBase128 form.
 func putBase128(b *bytes.Buffer, v uint32) {

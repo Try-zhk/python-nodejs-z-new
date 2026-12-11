@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"time"
 )
 
@@ -22,14 +23,23 @@ import (
 // ---------------------------------------------------------------------------
 
 // siteIdentity is the seed for every derived date. It is built from state that
-// already survives a restart (the instance UUID and the reality SNI), so no new
-// file is needed and no new artifact appears on disk.
+// already survives a restart (the deployment's per-boot secret -- the REALITY
+// private key -- and the reality SNI), so no new file is needed and no new
+// artifact appears on disk.
+//
+// The secret must not be the UUID: the UUID is derived from the public IP,
+// so a prober who knows the IP could recompute every value seeded from it --
+// post dates, robots rules, asset versions -- and match them against the
+// served site. Seeded from the private key, none of them is predictable
+// from outside. (The fallback in siteSecret() still passes the UUID when no
+// keypair exists, which only happens for a runtimeState that never ran
+// initConfig.)
 type siteIdentity struct {
 	seed [32]byte
 }
 
-func newSiteIdentity(uuid, sni string) siteIdentity {
-	sum := sha256.Sum256([]byte("site|" + uuid + "|" + sni))
+func newSiteIdentity(secret, sni string) siteIdentity {
+	sum := sha256.Sum256([]byte("site|" + secret + "|" + sni))
 	return siteIdentity{seed: sum}
 }
 
@@ -56,6 +66,39 @@ func (id siteIdentity) pick(label string, lo, hi int) int {
 func (id siteIdentity) siteEpoch(now time.Time) time.Time {
 	days := id.pick("epoch", 210, 1200)
 	return dayStart(now.AddDate(0, 0, -days))
+}
+
+// anchor is the instant every visible date is computed from.
+//
+// It is fixed per deployment -- derived from the identity, never from the
+// clock -- so the dates never move. The old call sites passed time.Now() in,
+// which made all five journal dates, the about page's modified date, the
+// work page's and the sitemap's newest date drift one day forward every
+// day, while the landing page (pageOnce-cached) stayed frozen: a static
+// site whose archive advances daily with no new content, and whose index
+// disagrees with its own pages about what day it is. A return visitor
+// could watch it happen over two days.
+//
+// The window is one of 2024, 2025 or 2026 (picked from the identity),
+// plus 0-329 days, so the newest post lands somewhere in that year:
+// recent enough to be a live studio's archive, never in the future of any
+// deployment that boots after the window ends, and the same on every boot
+// from the same keypair. The year is picked, not fixed: a fixed 2026
+// window made every deployment's newest post land in the same calendar
+// year, which is a cross-deployment family marker -- enumerate a few of
+// these sites and they all stop posting in 2026. Spreading the year keeps
+// any one site plausible while the family no longer shares a single year.
+//
+// The anchor follows the keypair, not the deployment: wiping the state
+// files mints a new keypair, and the anchor (like the subscription path
+// and the public key) rotates with it. Only a restart that keeps .c5
+// leaves the anchor untouched. A deployment that runs into a later year
+// simply shows an older archive, which is what a small studio's site does
+// when it stops posting.
+func (id siteIdentity) anchor() time.Time {
+	year := 2024 + id.pick("anchor-year", 0, 3)
+	base := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+	return dayStart(base.AddDate(0, 0, id.pick("anchor", 0, 330)))
 }
 
 // dayStart snaps t to midnight UTC.
@@ -90,7 +133,11 @@ func (id siteIdentity) postDates(now time.Time, count int) []time.Time {
 			break
 		}
 		out = append(out, cursor)
-		cursor = dayStart(cursor.AddDate(0, 0, -id.pick("gap", 9, 70)))
+		// The index is part of the label: pick hashes seed+label, so the same
+		// label always draws the same value, and calling pick("gap", ...) on
+		// every step produced one fixed gap between every post -- a strict
+		// cadence, which is exactly what the comment above says this is not.
+		cursor = dayStart(cursor.AddDate(0, 0, -id.pick(fmt.Sprintf("gap-%d", i), 9, 70)))
 	}
 	return out
 }
@@ -113,9 +160,24 @@ func (id siteIdentity) lastModified(now time.Time) time.Time {
 // Real sites bust their cache when a file changes; the value has to look like
 // it was generated once, not per request. It is derived from the identity, so
 // it is stable for the life of the deployment and different across deployments.
+// Because the identity is now seeded from the REALITY private key (see
+// siteSecret), the version is no longer predictable from the public IP the
+// way the old UUID-seeded one was.
 func (id siteIdentity) assetVersion() string {
 	sum := sha256.Sum256(append(id.seed[:], []byte("asset")...))
 	return hex.EncodeToString(sum[:4])
+}
+
+// assetModTime is the Last-Modified reported for one static asset.
+//
+// Every asset used to report the same fixed instant, which is what a
+// generated site looks like: a real site's files change on different days.
+// Each asset gets its own offset back from the site's last change, drawn
+// from the identity, so the values differ per asset, differ per deployment,
+// and never move on restart.
+func (id siteIdentity) assetModTime(label string, now time.Time) time.Time {
+	base := id.lastModified(now)
+	return dayStart(base.AddDate(0, 0, -id.pick("lm-"+label, 0, 60)))
 }
 
 // robotsDisallow returns the paths the site tells crawlers to stay out of.

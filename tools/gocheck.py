@@ -1,5 +1,7 @@
 """Structural checks for the Go sources, since no Go toolchain is available.
 
+手动运行，不进 CI。
+
 Not a compiler: it balances brackets outside strings/comments, and checks that
 every identifier the new code references is defined somewhere in the package.
 """

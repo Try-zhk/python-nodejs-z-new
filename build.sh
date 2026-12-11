@@ -12,9 +12,18 @@
 #   1. garble build  - obfuscates package paths and identifiers, which is what
 #                      removes the bulk of the vendor strings and the module
 #                      list from the binary.
-#   2. tools/scrub.py - zeroes the .go.buildinfo section (so `go version -m`
-#                       prints nothing) and rewrites the last vendor markers.
-#   3. verification  - asserts the markers are gone and the C ABI still works.
+#   2. tools/gate_cgo_avx.sh - SIGILL gate: no VEX-encoded instruction in the
+#                      cgo signal path (x86 only). Runs on the unstripped
+#                      output -- stripping first would blind it. A garbled
+#                      build has no symbol table at all (garble links with
+#                      -s unconditionally), so the gate runs on a parallel
+#                      plain build of the same tree instead; see the gate
+#                      block below for why the codegen is identical.
+#   3. tools/scrub.py - zeroes the .go.buildinfo section (so `go version -m`
+#                      prints nothing) and rewrites the last vendor markers.
+#   4. strip - removes the symbol table now that the gate has had its look;
+#              same result as the old -s at link time.
+#   5. verification  - asserts the markers are gone and the C ABI still works.
 #
 # `with_acme` is intentionally absent: this runtime only ever writes self-signed
 # certificates, and the ACME provider registry is empty, so the tag would pull
@@ -33,12 +42,23 @@ cd "$(dirname "$0")"
 #
 # -march=x86-64 把目标降到基线（SSE2），-mno-avx/-mno-avx2 显式排除向量路径。
 # -maes 保留：AES-NI 是 2008 年后的 CPU 都有的特性，QUIC 握手依赖它。
+# GOAMD64 / GOARM64 是兼容性下限，不是可选项：继承来的 GOAMD64=v3 会静默
+# 抬高指令集基线（与 L26 的 CGO_CFLAGS 同型问题），与 SIGILL 修复的目的
+# 直接冲突。处理与 CGO_CFLAGS 同款思路——先去掉已有的不安全值，再写安全
+# 的默认值：只有下限本身被保留，其余一律压回下限。
+[ "${GOAMD64:-v1}" = "v1" ] || GOAMD64=v1
 export GOAMD64="${GOAMD64:-v1}"
+[ "${GOARM64:-v8.0}" = "v8.0" ] || GOARM64=v8.0
 export GOARM64="${GOARM64:-v8.0}"
 # 只在 x86 上设 CGO_CFLAGS：aarch64 的 gcc 不认识 -maes / -mno-avx，
 # 直接报 unrecognized command-line option。
+#
+# 调用方传进来的旗标保留在前，安全旗标追加在后：gcc 里后出现的 -march /
+# -mavx / -mno-avx 会赢，所以调用方可以加东西，但撤不掉这组下限。
+# （-mavx512* 是个例外：-mno-avx 管不到 AVX-512，要关它得另外加
+# -mno-avx512f；调用方真要传向量旗标请走构建说明，不要悄悄塞环境变量。）
 if [ "$(go env GOARCH)" = "amd64" ]; then
-	export CGO_CFLAGS="${CGO_CFLAGS:--O2 -march=x86-64 -maes -mno-avx -mno-avx2}"
+	export CGO_CFLAGS="${CGO_CFLAGS:+$CGO_CFLAGS }-O2 -march=x86-64 -maes -mno-avx -mno-avx2"
 fi
 
 TAGS="${TAGS:-with_quic with_utls}"
@@ -51,8 +71,26 @@ OUT="${OUT:-librt-core-${ARCH}.so}"
 GARBLE="${GARBLE:-1}"
 GARBLE_LITERALS="${GARBLE_LITERALS:-0}"
 SEED="${SEED:-}"
-LDFLAGS="${LDFLAGS:--s -w -buildid=}"
-# Only rt0/rt1/rt2 stay global in the core: a recovered payload should
+# GATE_ARTIFACT names the file the SIGILL gate inspects, explicitly.
+#
+# The gate cannot run on the shipped artifact when it is garbled (garble
+# links with -s, so there is no symbol table for objdump to find
+# x_cgo_sigaction in) -- it runs on a parallel plain build of the same tree
+# instead. That parallel build's path used to be an unnamed temp file inside
+# the gate block; naming it here makes the gate target visible in the log
+# and keepable: set GATE_ARTIFACT to keep the plain build for inspection
+# instead of deleting it after the gate. Unset (the default) keeps the old
+# behaviour -- temp dir, deleted after the gate. A plain (GARBLE=0) build
+# gates $OUT itself, so GATE_ARTIFACT is only meaningful with GARBLE=1;
+# setting it for a plain build is an error, not a silent override, because
+# gating a file this script did not just build would prove nothing about
+# the artifact it ships.
+GATE_ARTIFACT="${GATE_ARTIFACT:-}"
+LDFLAGS="${LDFLAGS:--w -buildid=}"
+# 注意这里没有 -s：门禁要靠符号表认出 x_cgo_sigaction，链接期 strip 会让
+# 门禁变瞎（见下）。strip 改在门禁之后显式做一次，结果一样（产物不带符号
+# 表），只是顺序换成了“先验后剥”。
+# Only rt0/rt1/rt2/rt3 stay global in the core: a recovered payload should
 # carry no _cgoexp_* wrappers and no service_* names in .dynsym.
 # cgo runs the external linker from a temp dir, so the script path has to be
 # absolute or ld cannot find it.
@@ -137,6 +175,49 @@ else
 	build_plain
 fi
 
+# SIGILL 门禁：cgo 信号处理路径里不许有 VEX 编码指令（见
+# tools/gate_cgo_avx.sh 的头注释）。必须在 strip 之前跑——剥掉符号表之后
+# objdump 认不出函数名，门禁会变瞎（脚本里有防瞎保护，会直接报错）。
+# 只查 x86：ARM 没有 VEX 编码可查。
+#
+# 混淆构建不能直接过门禁：garble 在链接时无条件追加 -w -s（它
+# transformer.go 里写死的），所以混淆产物没有符号表，objdump 认不出
+# x_cgo_sigaction——不是 -tiny 的问题，不加 -tiny 也一样（实测：不加
+# -tiny 的 garble 构建 nm 同样是 0 个符号）。于是对混淆构建改过一道
+# 平行 plain 构建：信号路径是 C 代码，gcc 用同一组 CGO_CFLAGS 编译，
+# garble 只改写 Go 源码、从不动 C 代码，所以平行构建里
+# x_cgo_sigaction 的机器码与出货产物里的一致；门禁查的正是这段 C 代码
+# 有没有被向量化，与混淆无关。平行构建只用于过门禁，不出货。
+if [ "$ARCH" = "x86" ]; then
+	if [ "$GARBLE" = "1" ]; then
+		if [ -n "$GATE_ARTIFACT" ]; then
+			gate_out="$GATE_ARTIFACT"
+			gate_dir=""
+		else
+			gate_dir="$(mktemp -d)"
+			gate_out="$gate_dir/librt-core-${ARCH}-gate.so"
+		fi
+		mkdir -p "$(dirname "$gate_out")"
+		OUT="$gate_out" build_plain
+		echo "gate artifact: $gate_out"
+		bash tools/gate_cgo_avx.sh "$gate_out"
+		if [ -n "$gate_dir" ]; then
+			rm -rf "$gate_dir"
+		fi
+		# cgo writes the header next to the gate artifact; its name follows
+		# the artifact's basename, not the default gate name.
+		rm -f "$(dirname "$gate_out")/$(basename "${gate_out%.so}").h"
+	else
+		if [ -n "$GATE_ARTIFACT" ]; then
+			echo "FATAL: GATE_ARTIFACT is only meaningful with GARBLE=1 (a plain build gates \$OUT itself: $OUT)" >&2
+			exit 2
+		fi
+		gate_out="$OUT"
+		echo "gate artifact: $gate_out"
+		bash tools/gate_cgo_avx.sh "$gate_out"
+	fi
+fi
+
 # Post-processing: drop the dependency list and the residual vendor markers.
 python3 tools/scrub.py "$OUT"
 
@@ -146,6 +227,23 @@ if go version -m "$OUT" 2>/dev/null | grep -q 'github.com/sagernet'; then
 	echo "FATAL: buildinfo still leaks the module list in $OUT" >&2
 	exit 1
 fi
+
+# Strip now that the gate has had its look. Same result as the old -s at link
+# time (no symbol table in the shipped file); strip only removes .symtab /
+# debug info, .dynsym (rt0-rt3) and the sections scrub just cleaned are kept,
+# so the ABI check below still sees what it needs.
+command -v strip >/dev/null 2>&1 || {
+	echo "FATAL: strip not found (binutils)" >&2
+	exit 1
+}
+strip "$OUT"
+
+# Prove the strip actually happened: the SIGILL gate above is blind on a
+# stripped file by design (it needs the symbol table), so a green gate run
+# says nothing about the shipped file's state. --expect-stripped checks
+# the opposite property -- .symtab gone, rt0 still exported -- and fails
+# the build if the strip step silently did nothing.
+bash tools/gate_cgo_avx.sh --expect-stripped "$OUT"
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.
 for sym in rt0 rt1 rt2 rt3; do
@@ -159,8 +257,9 @@ if nm -D --defined-only "$OUT" 2>/dev/null | grep -qw service_start; then
 	exit 1
 fi
 
-# cgo writes the C header next to the working directory; it is a build
-# artifact, not something the launchers need.
-rm -f .h
+# cgo writes the C header next to the output file, named after the
+# output file (<basename>.h); it is a build artifact, not something the
+# launchers need.
+rm -f "$(dirname "$OUT")/$(basename "${OUT%.so}").h"
 
 echo "OK: $OUT ($(du -h "$OUT" | cut -f1))"

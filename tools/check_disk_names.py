@@ -38,6 +38,16 @@ def check(name, cond, detail=""):
 
 def main():
     saved = app._BASE
+    # The rename checks use dummy bytes that can never match assets.json.
+    # adopt() now sha256-checks local files against the manifest and deletes
+    # a mismatch so ensure() re-downloads it; with the real manifest the
+    # dummy would be deleted and the rename would never happen, so the
+    # checks below would fail for a reason that has nothing to do with the
+    # rename. Verification of local files is covered by
+    # packfix_phase2_test.go; here the manifest is stubbed out so adopt()
+    # trusts the dummy files and only the rename behaviour is checked.
+    real_fetch_manifest = app._fetch_manifest
+    app._fetch_manifest = lambda refresh=False: None
     try:
         with tempfile.TemporaryDirectory() as tmp:
             os.environ["WORK_DIR"] = tmp
@@ -110,6 +120,7 @@ def main():
             check("failed rename falls back to the old name",
                   got == legacy, os.path.basename(got))
     finally:
+        app._fetch_manifest = real_fetch_manifest
         os.environ.pop("WORK_DIR", None)
 
     print("\n%d failed" % len(fails))

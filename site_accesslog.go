@@ -28,12 +28,16 @@ import (
 //   - it is flushed per line, so `tail -f` behaves the way it does on a real
 //     server.
 //
-// Nothing in a line identifies this process: the format is the stock one, and
-// the fields are the ones a visitor already produced.
+// The lines are the stock format, but they are not a verbatim transcript:
+// the caller redacts the subscription path before logging (see logAccess),
+// so a line never names the one URL that would hand out the node list.
+// A log that printed it would undo the derived-path work: anyone who can
+// read the file could fetch the subscription without knowing anything else.
 // ---------------------------------------------------------------------------
 
 const (
 	accessLogName  = "access.log"
+	errorLogName   = "error.log"
 	accessLogLimit = 4 << 20 // rotate at 4 MiB, like a small default
 )
 
@@ -60,7 +64,7 @@ func (a *accessLog) openLocked() error {
 		return nil
 	}
 	path := filepath.Join(a.dir, accessLogName)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		// A read-only runtime directory is not a reason to break the site;
 		// the log is a prop, and a site that serves without one is better
@@ -73,7 +77,32 @@ func (a *accessLog) openLocked() error {
 		a.size = st.Size()
 	}
 	a.file = f
+	// A real server directory holds error.log next to access.log; a directory
+	// with only the access log is the asymmetry. One startup notice on first
+	// creation, then nothing: a quiet site's error log is mostly startup
+	// lines, and the file is not written again.
+	a.ensureErrorLogLocked()
 	return nil
+}
+
+// ensureErrorLogLocked creates error.log (0600) next to the access log with
+// a single nginx startup notice, on first creation only.
+//
+// Caller holds a.mu.
+func (a *accessLog) ensureErrorLogLocked() {
+	if a.off || a.dir == "" {
+		return
+	}
+	path := filepath.Join(a.dir, errorLogName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() == 0 {
+		_, _ = fmt.Fprintf(f, "%s [notice] %d#0: nginx/1.24.0\n",
+			time.Now().Format("2006/01/02 15:04:05"), os.Getpid())
+	}
 }
 
 // Write appends one line in nginx's combined format.
@@ -143,6 +172,24 @@ func (a *accessLog) Close() {
 		_ = a.file.Close()
 		a.file = nil
 	}
+}
+
+// Disable closes the file and stops logging for good. Retirement uses it:
+// the retired server keeps no access log of its own, so a log that kept
+// growing after the rewrite would be the one file on disk that still
+// records the live service's traffic, and re-creating it after deletion
+// would just put a fresh-dated log next to a backdated server file.
+func (a *accessLog) Disable() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.file != nil {
+		_ = a.file.Close()
+		a.file = nil
+	}
+	a.off = true
 }
 
 // dashIfEmpty is nginx's "-" for a field the client did not send. It applies

@@ -321,28 +321,45 @@ void gd_scrub_env(void)
 		GS_EN_ARGO, GS_EN_SUB, GS_EN_TG, GS_EN_HOST, GS_EN_PATH,
 		/* What an existing one still carries. Both are live: core.go
 		 * resolves either spelling through its alias table. */
-		GS_EN_ARGO_LEGACY, GS_EN_SUB_LEGACY, GS_EN_TG_LEGACY,
+		GS_EN_ARGO_LEGACY, GS_EN_ARGO_DOMAIN,
+		GS_EN_SUB_LEGACY, GS_EN_SUB_PATH, GS_EN_TG_LEGACY,
 		/* Never had a neutral name. */
-		GS_EN_TUNNEL, GS_EN_PROXY, GS_EN_LRT
+		GS_EN_TUNNEL, GS_EN_PROXY, GS_EN_LRT,
+		/* S-new2 (red round 5): the identity and notify names the first
+		 * list missed -- same nine names as the Go list in
+		 * stealth_linux.go, kept in step with it. */
+		GS_EN_UUID, GS_EN_UID, GS_EN_TUUID,
+		GS_EN_PASSWORD, GS_EN_PROXY_PASSWORD,
+		GS_EN_NOTIFY_CHAT, GS_EN_TG_CHAT_ID,
+		GS_EN_UDP_MASK_KEY, GS_EN_HY2_OBFS_PWD
 	};
 	char prefix[16];
 	int p;
 	size_t i;
 
-	char hard[16];
+	char stealth[16];
 
 	if (environ == NULL) {
 		return;
 	}
 	/*
-	 * Opt-in: PR_SET_DUMPABLE=0 already makes /proc/<pid>/environ unreadable to
-	 * every other user, so this is belt-and-braces. It stays available for
-	 * hosts where the operator wants the block itself emptied.
+	 * Default-on since harden round 1 (2026-12-10): the values in this
+	 * block are live tokens, the panel user is the process owner so
+	 * PR_SET_DUMPABLE=0 does not keep them out of /proc/PID/environ, and
+	 * every reader that needs them afterwards reads the snapshot the core
+	 * took at boot, the Go runtime copy, or the launcher's own dict --
+	 * verified, not assumed. The only off switch is KSRT_STEALTH=0, the
+	 * same fail-safe that skips the rest of the hiding: when the operator
+	 * turns stealth off, the service must keep working exactly as before.
+	 * KSRT_HARDEN still exists, but it gates the argv rewrite only, not
+	 * this: argv carries no secret and a bare interpreter with no
+	 * arguments is itself a slightly unusual shape, so that one stays
+	 * opt-in.
 	 */
-	gd_text(GS_ENV_HARDEN, hard, sizeof(hard));
+	gd_text(GS_ENV_STEALTH, stealth, sizeof(stealth));
 	{
-		const char *v = hard[0] != '\0' ? getenv(hard) : NULL;
-		if (v == NULL || v[0] != '1') {
+		const char *v = stealth[0] != '\0' ? getenv(stealth) : NULL;
+		if (v != NULL && v[0] == '0' && v[1] == '\0') {
 			return;
 		}
 	}
